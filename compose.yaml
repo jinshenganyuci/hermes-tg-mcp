@@ -1,0 +1,25 @@
+services:
+  channels:
+    image: ${TG_IMAGE:-hermes-tg-mcp:0.1.0}
+    build:
+      context: .
+    platform: linux/amd64
+    user: "${TG_UID:-23766}:${TG_GID:-23766}"
+    restart: unless-stopped
+    stop_grace_period: 90s
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:mode=1777,nosuid,nodev"]
+    environment:
+      TG_HOST: ${TG_HOST:?provision before starting}
+      TG_DEMO: ${TG_DEMO:-0}
+    ports:
+      - "${TG_BIND:?set TG_BIND}:${TG_PORT:-18876}:8787"
+    volumes:
+      - ./data:/app/data
+      - ./secrets:/app/secrets:ro
+    logging:
+      driver: json-file
+      options: {max-size: "5m", max-file: "3"}
