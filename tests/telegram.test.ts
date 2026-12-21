@@ -27,6 +27,9 @@ class Fake extends EventEmitter {
       content: { caption: { text: '测试说明文字' } },
     })
     switch (args._) {
+      case 'getOption':
+        assert.equal(args.name, 'my_id')
+        return { _: 'optionValueInteger', value: '34' }
       case 'checkAuthenticationPassword':
         this.auth('authorizationStateReady')
         return {}
@@ -89,9 +92,83 @@ test('TDLib requests a QR only, rotates tokens, handles 2FA and closes without l
     'requestQrCodeAuthentication',
     'requestQrCodeAuthentication',
     'checkAuthenticationPassword',
-    'getMe',
+    'getOption',
     'close',
   ])
+})
+
+test('restored sessions fall back to getMe if my_id is not available', async () => {
+  const client = new Fake()
+  const invoke = client.invoke.bind(client)
+  client.invoke = async (q) => q._ === 'getOption' ? { _: 'optionValueEmpty' } : invoke(q)
+  const source = adapter(client)
+  client.auth('authorizationStateReady')
+  await tick()
+  assert.equal(source.auth().account, '34')
+  assert.deepEqual(client.requests, ['getMe'])
+  await source.close()
+})
+
+test('an earlier failed QR request cannot undo a completed authorization', async () => {
+  const client = new Fake()
+  const invoke = client.invoke.bind(client)
+  let reject!: (e: Error) => void
+  client.invoke = async (q) => q._ === 'requestQrCodeAuthentication'
+    ? new Promise((_, fail) => { reject = fail })
+    : invoke(q)
+  const source = adapter(client)
+  client.auth('authorizationStateWaitPhoneNumber')
+  client.auth('authorizationStateReady')
+  await tick()
+  reject(new Error('late response'))
+  await tick()
+  assert.equal(source.auth().state, 'ready')
+  assert.equal(source.auth().qr, undefined)
+  await source.close()
+})
+
+test('one unavailable chat or supergroup cannot hide other channels', async () => {
+  const client = new Fake()
+  const invoke = client.invoke.bind(client)
+  client.invoke = async (q) => {
+    if (q._ === 'getChat' && q.chat_id === -3) throw { code: 400, message: 'Chat not found' }
+    if (q._ === 'getChat' && q.chat_id === -4) throw { code: 400, message: 'Chat is not accessible' }
+    if (q._ === 'getChat' && q.chat_id === -5)
+      return { id: -5, type: { _: 'chatTypeSupergroup', is_channel: true, supergroup_id: 5 } }
+    if (q._ === 'getSupergroup' && q.supergroup_id === 5) throw { code: 400, message: 'Supergroup not found' }
+    return invoke(q)
+  }
+  const source = adapter(client)
+  client.auth('authorizationStateReady')
+  await tick()
+  for (const id of [-3, -4, -5]) client.emit('update', { _: 'updateNewChat', chat: { id, type: { is_channel: true } } })
+  assert.deepEqual((await source.channels()).map((c) => c.id), ['-1'])
+  await assert.rejects(source.channel('-5'), (e: Fault) => e.status === 404)
+  await source.close()
+})
+
+test('channel list retries transient errors once, preserving permanent failures and rate limits', async () => {
+  const client = new Fake()
+  const invoke = client.invoke.bind(client)
+  const source = adapter(client)
+  client.auth('authorizationStateReady')
+  await tick()
+  let count = 0
+  let code = 500
+  client.invoke = async (q) => {
+    if (q._ === 'loadChats' && q.chat_list._ === 'chatListMain' && ++count !== 2)
+      throw { code, message: 'Chat not found' }
+    return invoke(q)
+  }
+  assert.equal((await source.channels()).length, 1)
+  assert.equal(count, 2)
+  code = 400
+  await assert.rejects(source.channels(), (e: Fault) => e.status === 502)
+  assert.equal(count, 3)
+  code = 429
+  await assert.rejects(source.channels(), (e: Fault) => e.status === 429)
+  assert.equal(count, 4)
+  await source.close()
 })
 
 test('restored sessions enumerate archived channels and reject chats, protected posts, loss of membership and floods', async () => {

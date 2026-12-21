@@ -283,7 +283,7 @@ async function apply(removeConfirmed = false) {
             <ChevronRight class="channel-chevron" :size="15" />
           </button>
         </div>
-        <div v-else class="empty" role="status">
+        <div v-else-if="!channelsError" class="empty" role="status">
           <span class="empty-icon"
             ><LoaderCircle v-if="loading" class="spinning" :size="22" /><ListFilter v-else :size="22"
           /></span>
@@ -291,7 +291,7 @@ async function apply(removeConfirmed = false) {
           <p>
             {{
               loading
-                ? '请稍候。'
+                ? 'Telegram 已登录，正在加载主列表和归档频道。'
                 : entries.length
                   ? '试试其他名称或授权状态。'
                   : '频道会在加入 Telegram 后出现在这里。'

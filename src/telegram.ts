@@ -2,6 +2,7 @@ import * as tdl from 'tdl'
 import { getTdjson } from 'prebuilt-tdlib'
 import { Fault, type Auth, type Channel, type Post, type Source } from './types.js'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 
 type Packet = { _: string; [key: string]: any }
 interface Client {
@@ -54,7 +55,7 @@ export function adapter(client: Client): Source {
         for (const list of ['chatListMain', 'chatListArchive']) {
           for (let i = 0; i < 150; i++) {
             try {
-              await call({ _: 'loadChats', chat_list: { _: list }, limit: 100 })
+              await readMetadata({ _: 'loadChats', chat_list: { _: list }, limit: 100 })
             } catch (e) {
               if (e instanceof Fault && e.status === 404) break
               throw e
@@ -70,7 +71,7 @@ export function adapter(client: Client): Source {
   const fail = (message: string) => {
     if (!closed) auth = { state: 'error', connected: false, error: message }
   }
-  async function call(args: Packet) {
+  async function call(args: Packet, timeout = 12000) {
     if (closed) throw new Fault('CLOSED', '会话已关闭', 409)
     if (floodUntil > Date.now())
       throw new Fault('RATE_LIMIT', '请稍后再试', 429, Math.ceil((floodUntil - Date.now()) / 1000))
@@ -79,7 +80,7 @@ export function adapter(client: Client): Source {
       return await Promise.race([
         client.invoke(args),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Fault('TIMEOUT', 'Telegram 连接超时', 504)), 12000)
+          timer = setTimeout(() => reject(new Fault('TIMEOUT', 'Telegram 连接超时', 504)), timeout)
         }),
       ])
     } catch (e) {
@@ -91,13 +92,33 @@ export function adapter(client: Client): Source {
         throw new Fault('RATE_LIMIT', 'Telegram 限流', 429, delay)
       }
       if (err?.code === 404) throw new Fault('MISSING', '内容不可用', 404)
+      // A stale entry in updateNewChat can outlive its local metadata. Only these
+      // specific 400 responses identify a missing item, not a failed list request.
+      if (err?.code === 400) {
+        if (args._ === 'getChat' && ['Chat not found', 'Chat is not accessible'].includes(err.message ?? ''))
+          throw new Fault('MISSING', '频道不可访问', 404)
+        if (args._ === 'getSupergroup' && err.message === 'Supergroup not found')
+          throw new Fault('MISSING', '频道不可访问', 404)
+      }
+      if (err?.code === 500 || err?.code === 502 || err?.code === 503)
+        throw new Fault('TEMPORARY', 'Telegram 暂时无法读取数据，请稍后重试', 502)
       throw new Fault('TELEGRAM', 'Telegram 请求未完成，请检查账号、权限及网络', 502)
     } finally {
       clearTimeout(timer)
     }
   }
-  async function authorization(s: Packet) {
-    const version = ++epoch
+  async function readMetadata(args: Packet) {
+    const version = epoch
+    try {
+      return await call(args)
+    } catch (e) {
+      if (!(e instanceof Fault && (e.code === 'TEMPORARY' || e.code === 'TIMEOUT'))) throw e
+      await delay(750)
+      if (closed || version !== epoch) throw new Fault('STATE', '账号状态已变化', 409)
+      return call(args)
+    }
+  }
+  async function authorization(s: Packet, version: number) {
     switch (s._) {
       case 'authorizationStateWaitTdlibParameters':
         return
@@ -112,8 +133,16 @@ export function adapter(client: Client): Source {
         auth = { state: 'password', connected: auth.connected }
         break
       case 'authorizationStateReady': {
-        const me = await call({ _: 'getMe' })
-        if (epoch === version) auth = { state: 'ready', connected: auth.connected, account: String(me.id) }
+        // my_id is local to the authorized TDLib session. With the optional user
+        // cache disabled, getMe may need a slow network fetch during a cold start.
+        auth = { state: 'starting', connected: auth.connected }
+        const option = await readMetadata({ _: 'getOption', name: 'my_id' })
+        if (closed || epoch !== version) return
+        const id = option._ === 'optionValueInteger' && /^[1-9][0-9]*$/.test(option.value)
+          ? option.value
+          : (await call({ _: 'getMe' }, 45000)).id
+        if (!/^[1-9][0-9]*$/.test(String(id))) throw new Fault('ACCOUNT', '暂时无法读取账号')
+        if (epoch === version) auth = { state: 'ready', connected: auth.connected, account: String(id) }
         break
       }
       default:
@@ -127,10 +156,10 @@ export function adapter(client: Client): Source {
   }
   async function channel(id: string): Promise<Channel> {
     if (!chats.has(id) && auth.state === 'ready') await loadLists()
-    const c = await call({ _: 'getChat', chat_id: chatId(id) })
+    const c = await readMetadata({ _: 'getChat', chat_id: chatId(id) })
     if (String(c.id) !== id || c.type?._ !== 'chatTypeSupergroup' || c.type.is_channel !== true)
       throw new Fault('DENIED', '仅支持频道', 403)
-    const sg = await call({ _: 'getSupergroup', supergroup_id: c.type.supergroup_id })
+    const sg = await readMetadata({ _: 'getSupergroup', supergroup_id: c.type.supergroup_id })
     const status = sg.status
     if (
       !sg.is_channel ||
@@ -170,8 +199,15 @@ export function adapter(client: Client): Source {
   client.on('error', () => fail('初始化失败，请核对应用凭据及网络。'))
   client.on('update', (u) => {
     if (closed) return
-    if (u._ === 'updateAuthorizationState')
-      void authorization(u.authorization_state).catch(() => fail('无法完成登录，请核对应用凭据及网络。'))
+    if (u._ === 'updateAuthorizationState') {
+      const version = ++epoch
+      void authorization(u.authorization_state, version).catch(() => {
+        if (version !== epoch) return
+        fail(u.authorization_state._ === 'authorizationStateReady'
+          ? 'Telegram 已授权，但暂时无法读取账号。请重新连接。'
+          : '无法完成登录，请核对应用凭据及网络。')
+      })
+    }
     if (u._ === 'updateConnectionState') auth.connected = u.state?._ === 'connectionStateReady'
     if (u._ === 'updateNewChat' && u.chat?.type?.is_channel) chats.add(String(u.chat.id))
     if (!handlers.size || auth.state !== 'ready') return

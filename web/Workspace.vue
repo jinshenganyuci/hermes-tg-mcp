@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { BellRing, CircleAlert, ListFilter, Radio, RefreshCw, Search, Send } from 'lucide-vue-next'
 import { api, messageOf, type Channel, type Status } from './api'
 import Rules from './Rules.vue'
@@ -33,7 +33,7 @@ async function loadChannels() {
   try {
     channels.value = (await api.channels()).items
   } catch (error) {
-    if (!props.handleAccess(error)) channelsError.value = messageOf(error)
+    if (!props.handleAccess(error)) channelsError.value = '频道列表加载失败。' + messageOf(error)
   } finally {
     loading.value = false
   }
@@ -49,6 +49,12 @@ function openRule(id: string) {
 }
 
 onMounted(loadChannels)
+watch(
+  () => props.status.auth.connected,
+  (online) => {
+    if (online && channelsError.value && !channels.value.length) void loadChannels()
+  },
+)
 </script>
 
 <template>
