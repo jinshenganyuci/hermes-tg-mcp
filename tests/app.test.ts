@@ -66,6 +66,7 @@ test('HTTPS admin origin, cookie isolation, MCP auth, discovery and permitted se
   })
   assert.equal(init.serverInfo.name, 'hermes-tg-mcp')
   assert.deepEqual((await rpc('tools/list', {})).tools.map((v: { name: string }) => v.name).sort(), [
+    'get_message',
     'list_channels',
     'search_messages',
   ])

@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { z } from 'zod'
-import { Fault, type Notify, type Rule, type Source } from './types.js'
+import { Fault, type Audience, type Notify, type Rule, type Source } from './types.js'
 import { Search, formatResult, querySchema } from './search.js'
 import { Monitor } from './monitor.js'
 import { render } from './notify.js'
@@ -14,7 +14,9 @@ export const ruleSchema = z.strictObject({
   mode: z.enum(['off', 'keywords', 'all']),
   keywords: z.array(z.string().trim().min(1).max(80)).max(32),
   allowModel: z.boolean().default(false),
-})
+  allowFullText: z.boolean().default(false),
+}).refine((rule) => !rule.allowFullText || rule.allowModel, '请先允许 Hermes 查询片段')
+export const messageSchema = z.strictObject({ message_ref: z.string().uuid() })
 export const mcpSchema = querySchema.extend({
   request_id: z
     .string()
@@ -63,19 +65,27 @@ export class Account {
       throw new Fault('LOGIN', '账号已离线，请重新登录', 409)
   }
   async save(r: Rule) {
+    r = ruleSchema.parse(r)
     if (r.mode === 'keywords' && !r.keywords.length) throw new Fault('EMPTY', '请填写监控关键词')
     const c = await this.source.channel(r.id)
     this.requireAccount()
     if (c.protected || c.id !== r.id) throw new Fault('PROTECTED', '该频道禁止分享内容', 403)
     this.db.prepare('INSERT OR REPLACE INTO rules(id,rule) VALUES(?,?)').run(r.id, JSON.stringify(r))
+    this.search.revoke(r.id)
     this.updateWatch()
     await this.monitor.configure(r)
   }
   remove(id: string) {
     this.requireAccount()
     this.db.prepare('DELETE FROM rules WHERE id=?').run(identifier.parse(id))
+    this.search.revoke(id)
     this.updateWatch()
     this.monitor.remove(id)
+  }
+  async getMessage(raw: z.input<typeof messageSchema>, audience: Audience) {
+    this.requireAccount()
+    const { message_ref } = messageSchema.parse(raw)
+    return this.search.detail(message_ref, audience)
   }
   async query(raw: z.input<typeof mcpSchema>) {
     const { request_id, ...input } = mcpSchema.parse(raw)
@@ -86,7 +96,7 @@ export class Account {
         return rule.allowModel
       })
     if (permissions().every(Boolean)) {
-      const page = await this.search.run(input)
+      const page = await this.search.run(input, 'mcp')
       if (!permissions().every(Boolean)) throw new Fault('DENIED', '访问范围已变化', 403)
       return { ...page, mode: 'inline' }
     }

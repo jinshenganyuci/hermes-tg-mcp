@@ -1,16 +1,26 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import {
   ArrowDown,
   ArrowUpRight,
   CircleAlert,
   ClipboardList,
+  FileText,
   Filter,
   Info,
   LoaderCircle,
   Search,
 } from 'lucide-vue-next'
-import { api, ApiError, messageOf, type Channel, type Result, type Rule, type SearchQuery } from './api'
+import {
+  api,
+  ApiError,
+  messageOf,
+  type Channel,
+  type MessageDetail,
+  type Result,
+  type Rule,
+  type SearchQuery,
+} from './api'
 
 const props = defineProps<{
   channels: Channel[]
@@ -37,6 +47,11 @@ const error = ref('')
 const applied = ref<string>()
 const appliedChannels = ref<string[]>([])
 let requestVersion = 0
+const expanded = ref<number>()
+const detail = ref<MessageDetail>()
+const detailLoading = ref(false)
+const detailError = ref('')
+let detailRequest: AbortController | undefined
 
 const available = computed(() => {
   const channels = new Map(props.channels.map((channel) => [channel.id, channel]))
@@ -62,8 +77,46 @@ const query = computed<SearchQuery>(() => ({
 const fieldKey = computed(() => JSON.stringify(query.value))
 const changed = computed(() => applied.value !== undefined && applied.value !== fieldKey.value)
 const datesValid = computed(() => !from.value || !to.value || from.value <= to.value)
+const appliedRules = computed(() =>
+  JSON.stringify(props.rules.filter((rule) => appliedChannels.value.includes(rule.id))),
+)
+
+function closeMessage() {
+  detailRequest?.abort()
+  detailRequest = undefined
+  expanded.value = undefined
+  detail.value = undefined
+  detailError.value = ''
+  detailLoading.value = false
+}
+
+async function readMessage(index: number, reference?: string) {
+  if (!reference || busy.value || changed.value) return
+  closeMessage()
+  expanded.value = index
+  detailLoading.value = true
+  const request = new AbortController()
+  detailRequest = request
+  try {
+    const message = await api.message(reference, request.signal)
+    if (detailRequest === request) detail.value = message
+  } catch (failure) {
+    if (detailRequest !== request || props.handleAccess(failure)) return
+    detailError.value = messageOf(failure)
+  } finally {
+    if (detailRequest === request) {
+      detailRequest = undefined
+      detailLoading.value = false
+    }
+  }
+}
+
+watch([fieldKey, appliedRules], closeMessage, { flush: 'sync' })
+onDeactivated(closeMessage)
+onBeforeUnmount(closeMessage)
 
 function resetResults() {
+  closeMessage()
   results.value = []
   issues.value = []
   cursor.value = undefined
@@ -88,12 +141,22 @@ function linkAllowed(link: string) {
   return /^https:\/\/t\.me\/(?:c\/[0-9]+|[a-zA-Z0-9_]+)\/[0-9]+(?:\?single)?$/.test(link)
 }
 
+function sourceLink(item: Result, index: number) {
+  return expanded.value === index && detail.value ? detail.value.link : item.link
+}
+
+function toggleMessage(index: number, reference?: string) {
+  if (expanded.value === index) closeMessage()
+  else void readMessage(index, reference)
+}
+
 async function search(more = false) {
   if (busy.value || !chosen.value.length || !datesValid.value || (more && (!cursor.value || changed.value)))
     return
   const base = query.value
   const next = more ? cursor.value : undefined
   const version = ++requestVersion
+  closeMessage()
   if (!more) resetResults()
   appliedChannels.value = base.channels
   busy.value = true
@@ -237,14 +300,55 @@ async function search(more = false) {
         <ul v-if="results.length" class="result-list">
           <li v-for="(item, index) in results" :key="item.link + '-' + index" class="result">
             <header>
-              <strong>{{ item.channel }}</strong
-              ><time>{{ item.time }}</time>
+              <strong>{{ expanded === index && detail ? detail.channel : item.channel }}</strong
+              ><time>{{ expanded === index && detail ? detail.time : item.time }}</time>
             </header>
-            <p>{{ item.excerpt }}</p>
-            <small v-if="demo" class="helper">演示消息</small
-            ><a v-else-if="linkAllowed(item.link)" :href="item.link" target="_blank" rel="noopener noreferrer"
-              >在 Telegram 查看原帖 <ArrowUpRight :size="14"
-            /></a>
+            <p v-if="expanded !== index || !detail">{{ item.excerpt }}</p>
+            <div class="result-actions">
+              <button
+                v-if="item.message_ref && !changed"
+                type="button"
+                class="button button-secondary button-small"
+                :disabled="busy"
+                :aria-expanded="expanded === index"
+                :aria-controls="expanded === index ? 'query-message-' + index : undefined"
+                @click="toggleMessage(index, item.message_ref)"
+              >
+                <FileText :size="15" />{{ expanded === index ? '收起全文' : '查看全文' }}
+              </button>
+              <small v-if="demo" class="helper">演示消息</small>
+              <a
+                v-else-if="linkAllowed(sourceLink(item, index))"
+                :href="sourceLink(item, index)"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                在 Telegram 查看原帖 <ArrowUpRight :size="14" />
+              </a>
+            </div>
+            <div
+              v-if="expanded === index"
+              :id="'query-message-' + index"
+              class="message-detail"
+              :aria-busy="detailLoading"
+            >
+              <p v-if="detailLoading" class="notice" role="status">
+                <LoaderCircle :size="16" class="spinning" />正在读取原帖…
+              </p>
+              <div v-else-if="detailError" class="notice notice-error" role="alert">
+                <CircleAlert :size="16" />
+                <div>
+                  {{ detailError }}
+                  <button type="button" class="text-button" @click="readMessage(index, item.message_ref)">
+                    重试
+                  </button>
+                </div>
+              </div>
+              <template v-else-if="detail">
+                <p v-if="detail.text.trim()" class="message-text" dir="auto">{{ detail.text }}</p>
+                <p v-else class="helper">这条帖子没有正文或媒体说明。</p>
+              </template>
+            </div>
           </li>
         </ul>
         <div v-else class="empty">

@@ -12,6 +12,7 @@ export type Rule = {
   mode: 'off' | 'all' | 'keywords'
   keywords: string[]
   allowModel: boolean
+  allowFullText?: boolean
 }
 // Telegram IDs are decimal strings, time is Unix seconds. Message ID is TDLib's ID, not the post URL segment.
 export type Post = {
@@ -22,7 +23,9 @@ export type Post = {
   protected: boolean
   link?: string
 }
-export type Result = { channel: string; time: string; excerpt: string; link: string }
+export type Result = { channel: string; time: string; excerpt: string; link: string; message_ref?: string }
+export type MessageDetail = { channel: string; time: string; text: string; link: string }
+export type Audience = 'admin' | 'mcp'
 export type Page = { posts: Post[]; next?: string }
 export interface Source {
   auth(): Auth

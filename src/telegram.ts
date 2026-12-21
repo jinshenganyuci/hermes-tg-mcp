@@ -29,7 +29,7 @@ export function createTelegram(opts: {
     databaseEncryptionKey: Buffer.from(opts.key, 'hex').toString('base64'),
     tdlibParameters: {
       device_model: 'Hermes Channel Reader',
-      application_version: '0.1.0',
+      application_version: '0.2.0',
       system_language_code: 'zh',
       use_message_database: false,
       use_chat_info_database: false,

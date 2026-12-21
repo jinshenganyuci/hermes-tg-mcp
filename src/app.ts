@@ -6,7 +6,7 @@ import QRCode from 'qrcode'
 import { z } from 'zod'
 import { registerMcp } from './mcp.js'
 import { querySchema } from './search.js'
-import { ruleSchema } from './service.js'
+import { messageSchema, ruleSchema } from './service.js'
 import { Fault } from './types.js'
 import type { Runtime } from './runtime.js'
 
@@ -147,7 +147,8 @@ export function createApp(r: Runtime, settings: Settings) {
     r.current().remove(z.strictObject({ id: z.string() }).parse(req.body).id)
     return { ok: true }
   })
-  app.post('/api/search', async (req) => r.current().search.run(querySchema.parse(req.body)))
+  app.post('/api/search', async (req) => r.current().search.run(querySchema.parse(req.body), 'admin'))
+  app.post('/api/message', async (req) => r.current().getMessage(messageSchema.parse(req.body), 'admin'))
   app.post('/api/hits', async (req) => {
     const { id } = z.strictObject({ id: z.string().max(64) }).parse(req.body)
     return { items: await r.current().monitor.recent(id) }

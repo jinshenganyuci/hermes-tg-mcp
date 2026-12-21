@@ -1,6 +1,6 @@
-import type { Auth, Channel, Result, Rule } from '../src/types.js'
+import type { Auth, Channel, MessageDetail, Result, Rule } from '../src/types.js'
 
-export type { Auth, Channel, Result, Rule }
+export type { Auth, Channel, MessageDetail, Result, Rule }
 export type Monitor = {
   id: string
   lastCheck?: number
@@ -34,13 +34,14 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(endpoint: string, body?: object): Promise<T> {
+async function request<T>(endpoint: string, body?: object, signal?: AbortSignal): Promise<T> {
   let response: Response
   try {
     response = await fetch('/api/' + endpoint, {
       method: body === undefined ? 'GET' : 'POST',
       credentials: 'same-origin',
       cache: 'no-store',
+      signal,
       headers:
         body === undefined
           ? { Accept: 'application/json' }
@@ -75,6 +76,8 @@ export const api = {
   saveRule: (rule: Rule) => request<Ok>('rule', rule),
   removeRule: (id: string) => request<Ok>('remove', { id }),
   search: (query: SearchQuery) => request<SearchPage>('search', query),
+  message: (message_ref: string, signal?: AbortSignal) =>
+    request<MessageDetail>('message', { message_ref }, signal),
   hits: (id: string) => request<{ items: Result[] }>('hits', { id }),
 }
 

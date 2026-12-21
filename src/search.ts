@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { Fault, type Source, type Rule, type Post, type Result, type Channel } from './types.js'
+import { Fault, type Source, type Rule, type Post, type Result, type Channel, type Audience, type MessageDetail } from './types.js'
 
 export const querySchema = z.strictObject({
   channels: z.array(z.string().max(64)).min(1).max(10),
@@ -32,14 +32,56 @@ export function formatResult(c: Channel, p: Post): Result | null {
 
 type Stream = { id: string; next?: string; done: boolean; ids: string[] }
 type Saved = { key: string; streams: Stream[]; expires: number }
+type Reference = { account: string; channel: string; id: string; audience: Audience; expires: number }
+const lifetime = 10 * 60 * 1000
+const canRead = (rule: Rule, audience: Audience) =>
+  audience === 'admin' || (audience === 'mcp' && rule.allowModel && rule.allowFullText === true)
+
 export type Results = { items: Result[]; partial: boolean; issues: string[]; cursor?: string }
 export class Search {
   private saved = new Map<string, Saved>()
+  private references = new Map<string, Reference>()
   constructor(
     private source: Source,
     private rules: () => Rule[],
   ) {}
-  async run(input: z.input<typeof querySchema>): Promise<Results> {
+  revoke(channel: string) {
+    for (const [key, ref] of this.references) if (ref.channel === channel) this.references.delete(key)
+    for (const [key, page] of this.saved) if (page.streams.some((s) => s.id === channel)) this.saved.delete(key)
+  }
+  private resolve(key: string, audience: Audience) {
+    const ref = this.references.get(key)
+    const auth = this.source.auth()
+    if (
+      !ref || ref.audience !== audience || ref.expires <= Date.now() ||
+      auth.state !== 'ready' || auth.account !== ref.account ||
+      !this.rules().some((r) => r.id === ref.channel && canRead(r, audience))
+    ) throw new Fault('MESSAGE_REF', '全文引用已失效或没有访问权限，请重新查询', 403)
+    if (!auth.connected) throw new Fault('OFFLINE', '请在 Telegram 恢复连接后重试', 409)
+    return ref
+  }
+  async detail(key: string, audience: Audience): Promise<MessageDetail> {
+    const ref = this.resolve(key, audience)
+    const membership = async () => {
+      const channel = await this.source.channel(ref.channel)
+      this.resolve(key, audience)
+      if (channel.id !== ref.channel || channel.protected) throw new Fault('DENIED', '频道无法读取', 403)
+      return channel
+    }
+    await membership()
+    this.resolve(key, audience)
+    const post = await this.source.get(ref.channel, ref.id)
+    if (!post || post.id !== ref.id || post.channelId !== ref.channel)
+      throw new Fault('MISSING', '原帖已删除或不可用', 404)
+    const channel = await membership()
+    this.resolve(key, audience)
+    const view = formatResult(channel, post)
+    if (!view) throw new Fault('PROTECTED', '当前帖子受保护或没有可用链接', 403)
+    // Keep line breaks, tabs, indentation and emoji sequences in release notes.
+    const text = post.text.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0B-\x1F\x7F-\x9F\u202A-\u202E\u2066-\u2069]/g, '')
+    return { channel: view.channel, time: view.time, text, link: view.link }
+  }
+  async run(input: z.input<typeof querySchema>, audience?: Audience): Promise<Results> {
     const { channels, q = '', from, to, limit, cursor } = querySchema.parse(input)
     if (from && to && from > to) throw new Fault('DATE_RANGE', '起始日期晚于结束日期')
     const ids = [...new Set(channels)]
@@ -60,6 +102,7 @@ export class Search {
       ])
     }
     const key = access()
+    const references: Array<{ result: Result; channel: string; id: string }> = []
     for (const [k, v] of this.saved) if (v.expires < Date.now()) this.saved.delete(k)
     const old = cursor ? this.saved.get(cursor) : undefined
     if (cursor && old?.key !== key) throw new Fault('CURSOR', '游标失效或查询条件已变，请重新查询')
@@ -131,18 +174,33 @@ export class Search {
         .filter((s) => heads.has(s))
         .sort((a, b) => heads.get(b)!.time - heads.get(a)!.time)[0]
       if (!top) break
-      const hit = formatResult(members.get(top.id)!, heads.get(top)!)
-      if (hit) items.push(hit)
-      else issues.add('已略过受限制或无可用链接的帖子')
+      const post = heads.get(top)!
+      const hit = formatResult(members.get(top.id)!, post)
+      if (hit) {
+        items.push(hit)
+        if (audience && post.text.trim()) references.push({ result: hit, channel: top.id, id: post.id })
+      } else issues.add('已略过受限制或无可用链接的帖子')
       heads.delete(top)
       top.ids.shift()
     }
     if (access() !== key) throw new Fault('DENIED', '访问权限已变化', 403)
+    if (audience && references.length) {
+      const account = this.source.auth().account!
+      const allowed = new Set(this.rules().filter((r) => canRead(r, audience)).map((r) => r.id))
+      const now = Date.now()
+      for (const [k, ref] of this.references) if (ref.expires <= now) this.references.delete(k)
+      for (const { result, channel, id } of references) {
+        if (!allowed.has(channel)) continue
+        if (this.references.size >= 2000) this.references.delete(this.references.keys().next().value!)
+        result.message_ref = randomUUID()
+        this.references.set(result.message_ref, { account, channel, id, audience, expires: now + lifetime })
+      }
+    }
     let next: string | undefined
     if (streams.some((s) => !s.done || s.ids.length)) {
       next = randomUUID()
       if (this.saved.size >= 200) this.saved.delete(this.saved.keys().next().value!)
-      this.saved.set(next, { key, streams, expires: Date.now() + 600000 })
+      this.saved.set(next, { key, streams, expires: Date.now() + lifetime })
     }
     return { items, cursor: next, partial: issues.size > 0, issues: [...issues] }
   }

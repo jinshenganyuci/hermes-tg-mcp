@@ -19,7 +19,14 @@ import { api, messageOf, type Channel, type Rule } from './api'
 
 type Entry = Channel & { available: boolean }
 type Filter = 'all' | 'allowed' | 'unconfigured'
-type Draft = { enabled: boolean; alias: string; mode: Rule['mode']; keywords: string; allowModel: boolean }
+type Draft = {
+  enabled: boolean
+  alias: string
+  mode: Rule['mode']
+  keywords: string
+  allowModel: boolean
+  allowFullText: boolean
+}
 const props = defineProps<{
   channels: Channel[]
   rules: Rule[]
@@ -83,7 +90,14 @@ const visible = computed(() => {
 const current = computed(() => entries.value.find((channel) => channel.id === selectedId.value))
 const saved = computed(() => ruleMap.value.get(selectedId.value))
 const editable = computed(() => !!current.value?.available && !current.value.protected)
-const emptyDraft = (): Draft => ({ enabled: false, alias: '', mode: 'off', keywords: '', allowModel: false })
+const emptyDraft = (): Draft => ({
+  enabled: false,
+  alias: '',
+  mode: 'off',
+  keywords: '',
+  allowModel: false,
+  allowFullText: false,
+})
 const draft = ref<Draft>(emptyDraft())
 const fingerprint = (value: Draft) => JSON.stringify(value)
 const baseline = ref(fingerprint(draft.value))
@@ -102,6 +116,7 @@ function resetDraft() {
         mode: rule.mode,
         keywords: rule.keywords.join('\n'),
         allowModel: rule.allowModel,
+        allowFullText: rule.allowModel && rule.allowFullText === true,
       }
     : emptyDraft()
   baseline.value = fingerprint(draft.value)
@@ -120,6 +135,13 @@ watch(
 watch(savedFingerprint, () => {
   if (!dirty.value || busy.value) resetDraft()
 })
+watch(
+  () => draft.value.allowModel,
+  (allowed) => {
+    if (!allowed) draft.value.allowFullText = false
+  },
+  { flush: 'sync' },
+)
 watch(
   entries,
   (items) => {
@@ -205,6 +227,7 @@ async function apply(removeConfirmed = false) {
     mode: draft.value.mode,
     keywords,
     allowModel: draft.value.allowModel,
+    allowFullText: draft.value.allowModel && draft.value.allowFullText,
   }
   busy.value = true
   try {
@@ -380,11 +403,17 @@ async function apply(removeConfirmed = false) {
           <label class="option permission-option">
             <input v-model="draft.allowModel" type="checkbox" />
             <span
-              ><strong>允许查询结果进入 Hermes 模型</strong
+              ><strong>允许查询片段进入 Hermes 模型</strong
               ><small
-                >默认关闭。通过 Hermes 发起的查询将直接送往已绑定的平台。开启后允许 Hermes
-                模型读取查询结果。</small
+                >默认关闭，查询结果直送已绑定的平台。开启后，Hermes 模型可以读取帖子的简短片段。</small
               ></span
+            >
+          </label>
+          <label v-if="draft.allowModel" class="option permission-option">
+            <input v-model="draft.allowFullText" type="checkbox" />
+            <span
+              ><strong>允许 Hermes 按需读取全文</strong
+              ><small>默认关闭。仅在频道及相关内容允许这样使用时开启。网页查看全文不需要此权限。</small></span
             >
           </label>
           <div v-if="demo && (draft.mode !== 'off' || !draft.allowModel)" class="notice">

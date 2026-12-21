@@ -110,7 +110,7 @@ export class Runtime {
         const a = new Account(this.dir, this.source, account, this.notify)
         if (this.demo && !a.rules().length && !existsSync(join(this.dir, 'initialized'))) {
           for (const id of ['1', '2', '3'])
-            await a.save({ id, mode: 'off', alias: '', keywords: [], allowModel: true })
+            await a.save({ id, mode: 'off', alias: '', keywords: [], allowModel: true, allowFullText: true })
           writeFileSync(join(this.dir, 'initialized'), 'ok')
         }
         this.active = a
