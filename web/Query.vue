@@ -21,6 +21,7 @@ import {
   type Rule,
   type SearchQuery,
 } from './api'
+import { matchesChannel } from './channel'
 
 const props = defineProps<{
   channels: Channel[]
@@ -30,7 +31,6 @@ const props = defineProps<{
   demo: boolean
   handleAccess: (error: unknown) => boolean
 }>()
-const emit = defineEmits<{ 'open-rules': [] }>()
 const chosen = ref<string[]>([])
 const channelFilter = ref('')
 const keyword = ref('')
@@ -53,20 +53,16 @@ const detailLoading = ref(false)
 const detailError = ref('')
 let detailRequest: AbortController | undefined
 
-const available = computed(() => {
-  const channels = new Map(props.channels.map((channel) => [channel.id, channel]))
-  return props.rules.flatMap((rule) => {
-    const channel = channels.get(rule.id)
-    if (!channel || channel.protected) return []
-    return [{ id: rule.id, title: rule.alias || channel.title, original: channel.title }]
-  })
-})
-const visible = computed(() => {
-  const needle = channelFilter.value.trim().toLocaleLowerCase()
-  return available.value.filter((channel) =>
-    [channel.title, channel.original, channel.id].some((name) => name.toLocaleLowerCase().includes(needle)),
-  )
-})
+const available = computed(() => props.channels.filter((channel) => !channel.protected))
+const aliases = computed(() => new Map(props.rules.map((rule) => [rule.id, rule.alias])))
+const visible = computed(() =>
+  available.value.filter((channel) =>
+    matchesChannel(channel, aliases.value.get(channel.id), channelFilter.value),
+  ),
+)
+function titleFor(channel: Channel) {
+  return channel.username ? channel.title + ' (@' + channel.username + ')' : channel.title
+}
 const query = computed<SearchQuery>(() => ({
   channels: [...chosen.value],
   q: keyword.value.trim() || undefined,
@@ -77,9 +73,6 @@ const query = computed<SearchQuery>(() => ({
 const fieldKey = computed(() => JSON.stringify(query.value))
 const changed = computed(() => applied.value !== undefined && applied.value !== fieldKey.value)
 const datesValid = computed(() => !from.value || !to.value || from.value <= to.value)
-const appliedRules = computed(() =>
-  JSON.stringify(props.rules.filter((rule) => appliedChannels.value.includes(rule.id))),
-)
 
 function closeMessage() {
   detailRequest?.abort()
@@ -111,7 +104,7 @@ async function readMessage(index: number, reference?: string) {
   }
 }
 
-watch([fieldKey, appliedRules], closeMessage, { flush: 'sync' })
+watch(fieldKey, closeMessage, { flush: 'sync' })
 onDeactivated(closeMessage)
 onBeforeUnmount(closeMessage)
 
@@ -133,7 +126,7 @@ watch(available, (updated) => {
     requestVersion++
     resetResults()
     busy.value = false
-    error.value = '频道访问范围已变化，请重新选择频道后查询。'
+    error.value = '频道当前不可查询，请重新选择频道。'
   }
 })
 
@@ -194,30 +187,43 @@ async function search(more = false) {
         <fieldset class="mode-field" :disabled="busy">
           <legend class="field-title">查询频道</legend>
           <div class="query-selection">
-            <span class="helper">仅可查询已授权且内容未受保护的频道。</span
-            ><span class="tag">{{ chosen.length }} / 10</span>
+            <span class="helper">已加入且未受保护的频道均可查询。</span
+            ><span class="tag">已选 {{ chosen.length }} / 10</span>
           </div>
           <template v-if="available.length">
-            <label v-if="available.length > 6" class="input-search query-filter"
-              ><Filter :size="16" /><span class="sr-only">筛选可查询频道</span
-              ><input v-model="channelFilter" class="input" type="search" placeholder="查找可查询频道"
-            /></label>
-            <div class="channel-chip-list">
+            <label class="input-search query-filter">
+              <Filter :size="16" /><span class="sr-only">筛选可查询频道</span>
+              <input
+                v-model="channelFilter"
+                class="input"
+                type="search"
+                placeholder="频道名、别名、@用户名或链接"
+              />
+            </label>
+            <div class="channel-chip-list" aria-label="可查询频道">
               <label
                 v-for="channel in visible"
                 :key="channel.id"
                 class="channel-chip"
-                :title="channel.original"
+                :title="titleFor(channel)"
               >
                 <input
                   v-model="chosen"
                   type="checkbox"
                   :value="channel.id"
                   :disabled="chosen.length >= 10 && !chosen.includes(channel.id)"
-                /><span>{{ channel.title }}</span>
+                /><span>{{ aliases.get(channel.id) || channel.title }}</span>
               </label>
               <p v-if="!visible.length" class="helper">没有符合条件的频道。</p>
             </div>
+            <button
+              v-if="chosen.length"
+              type="button"
+              class="text-button clear-channel-selection"
+              @click="chosen = []"
+            >
+              清空已选频道
+            </button>
           </template>
           <div v-else class="notice query-filter" role="status">
             <Info :size="16" />
@@ -229,9 +235,7 @@ async function search(more = false) {
                     ? '暂时无法读取频道列表。'
                     : '还没有可查询的频道。'
               }}
-              <button v-if="!loading" type="button" class="text-button" @click="emit('open-rules')">
-                {{ channelsError ? '查看频道列表' : '前往授权' }}
-              </button>
+              <span v-if="!loading && !channelsError">加入新频道后，可点击「刷新数据」更新列表。</span>
             </div>
           </div>
         </fieldset>

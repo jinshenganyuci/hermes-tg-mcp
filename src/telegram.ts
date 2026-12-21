@@ -29,7 +29,7 @@ export function createTelegram(opts: {
     databaseEncryptionKey: Buffer.from(opts.key, 'hex').toString('base64'),
     tdlibParameters: {
       device_model: 'Hermes Channel Reader',
-      application_version: '0.2.0',
+      application_version: '0.3.0',
       system_language_code: 'zh',
       use_message_database: false,
       use_chat_info_database: false,
@@ -170,7 +170,8 @@ export function adapter(client: Client): Source {
     )
       throw new Fault('DENIED', '已离开频道', 403)
     chats.add(id)
-    return { id, title: c.title, protected: c.has_protected_content === true }
+    const username = sg.usernames?.active_usernames?.[0]
+    return { id, title: c.title, username, protected: c.has_protected_content === true }
   }
   async function post(c: Channel, m: Packet): Promise<Post> {
     if (String(m.chat_id) !== c.id || !m.is_channel_post) throw new Fault('DENIED', '非频道帖子', 403)

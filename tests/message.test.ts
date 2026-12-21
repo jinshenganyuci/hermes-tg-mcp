@@ -34,7 +34,7 @@ async function fixture(t: TestContext, notify?: Notify) {
   const dir = mkdtempSync(join(tmpdir(), 'tg-message-test-'))
   const state = {
     auth: { state: 'ready', account: 'fixture-first', connected: true } as Auth,
-    channel: { id: '1', title: '版本发布', protected: false } as Channel,
+    channel: { id: '1', title: '版本发布', username: 'fixture_release', protected: false } as Channel,
     member: true,
     message: { ...original } as Post | null,
     fetches: 0,
@@ -43,6 +43,7 @@ async function fixture(t: TestContext, notify?: Notify) {
   const source: Source = {
     ...demoSource(),
     auth: () => ({ ...state.auth }),
+    channels: async () => (state.member ? [{ ...state.channel }] : []),
     async channel(id) {
       if (id !== state.channel.id || !state.member) throw new Fault('DENIED', '频道不可访问', 403)
       return { ...state.channel }
@@ -71,8 +72,8 @@ async function fixture(t: TestContext, notify?: Notify) {
   const login = await post('/api/login', { token: 'test-admin' })
   assert.equal(login.statusCode, 200)
   const admin = { cookie: String(login.headers['set-cookie']).split(';')[0] }
-  async function save(allowModel: boolean, allowFullText?: boolean) {
-    const payload = { id: '1', mode: 'off', keywords: [], allowModel, allowFullText }
+  async function save(alias: string) {
+    const payload = { id: '1', alias, mode: 'off', keywords: [] }
     const r = await post('/api/rule', payload, admin)
     assert.equal(r.statusCode, 200, r.body)
   }
@@ -126,9 +127,8 @@ function detail(hit: SearchHit) {
   return { channel: hit.channel, time: hit.time, link: hit.link, text: original.text }
 }
 
-test('MCP needs explicit full-text permission and the admin search can read an entire post independently', async (t) => {
+test('joined channels allow full-text reads without saved rules and keep web and MCP references separate', async (t) => {
   const f = await fixture(t)
-  await f.save(false)
   const first = await f.adminHit()
   const adminRef = ref(first)
   assert.equal(first.link, original.link)
@@ -143,11 +143,6 @@ test('MCP needs explicit full-text permission and the admin search can read an e
   assert.equal(page.statusCode, 200, page.body)
   assert.deepEqual(page.json(), detail(first))
 
-  await f.save(true)
-  const old = await f.modelHit()
-  assert.equal(old.message_ref, undefined)
-  assert.ok(!JSON.stringify(old).includes(ending))
-  await f.save(true, true)
   const hit = await f.modelHit()
   const modelRef = ref(hit)
   assert.notEqual(modelRef, adminRef)
@@ -166,36 +161,19 @@ test('MCP needs explicit full-text permission and the admin search can read an e
   assert.deepEqual(full.structuredContent, detail(hit))
 })
 
-test('full-text references cannot survive permission revocation, channel reauthorization or a new account', async (t) => {
+test('references belong to the account and clearing a rule leaves the channel readable', async (t) => {
   const f = await fixture(t)
-  await f.save(true, true)
-  const prior = ref(await f.modelHit())
-  await f.save(true, false)
-  const denied = await f.modelRead(prior)
-  assert.equal(denied.isError, true)
-  assert.ok(!JSON.stringify(denied).includes(ending))
-  assert.equal((await f.modelHit()).message_ref, undefined)
-  assert.equal(f.state.fetches, 0)
-
-  await f.save(true, true)
-  assert.equal((await f.modelRead(prior)).isError, true)
-  const beforeToggle = ref(await f.modelHit())
-  await f.save(false)
-  assert.equal((await f.modelRead(beforeToggle)).isError, true)
-
-  await f.save(true, true)
-  const removed = ref(await f.modelHit())
-  const removedAdmin = ref(await f.adminHit())
+  await f.save('软件动态')
+  assert.equal((await f.modelHit()).link, original.link)
   assert.equal((await f.post('/api/remove', { id: '1' }, f.admin)).statusCode, 200)
-  await f.save(true, true)
-  assert.equal((await f.modelRead(removed)).isError, true)
-  assert.ok((await f.adminRead(removedAdmin)).statusCode >= 400)
-
-  const oldAccount = ref(await f.modelHit())
+  assert.deepEqual(f.runtime.current().rules(), [])
+  const hit = await f.modelHit()
+  const oldAccount = ref(hit)
+  const oldWeb = ref(await f.adminHit())
   f.state.auth.account = 'fixture-second'
   await f.runtime.sync()
-  await f.save(true, true)
   assert.equal((await f.modelRead(oldAccount)).isError, true)
+  assert.ok((await f.adminRead(oldWeb)).statusCode >= 400)
   assert.equal(f.state.fetches, 0)
   const newHit = await f.modelHit()
   assert.deepEqual((await f.modelRead(ref(newHit))).structuredContent, detail(newHit))
@@ -203,7 +181,6 @@ test('full-text references cannot survive permission revocation, channel reautho
 
 test('full-text requests recheck live membership, protection, and exact message identity', async (t) => {
   const f = await fixture(t)
-  await f.save(true, true)
   const cases = [
     { member: false },
     { channel: { ...f.state.channel, protected: true } },
@@ -230,9 +207,8 @@ test('full-text requests recheck live membership, protection, and exact message 
   assert.deepEqual((await f.modelRead(ref(hit))).structuredContent, { ...detail(hit), text: updated })
 })
 
-test('an in-flight full-text read cannot outlive revoked consent', async (t) => {
+test('an in-flight full-text read rejects a channel left while retrieving the post', async (t) => {
   const f = await fixture(t)
-  await f.save(true, true)
   const messageRef = ref(await f.modelHit())
   let enter!: () => void
   let release!: () => void
@@ -249,7 +225,7 @@ test('an in-flight full-text read cannot outlive revoked consent', async (t) => 
   const pending = f.modelRead(messageRef)
   try {
     await Promise.race([entered, pending.then(() => assert.fail('Completed before fetching the post'))])
-    await f.save(true, false)
+    f.state.member = false
   } finally {
     release()
   }
@@ -261,28 +237,25 @@ test('an in-flight full-text read cannot outlive revoked consent', async (t) => 
 test('full-text references expire without fetching the original post', async (t) => {
   const f = await fixture(t)
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
-  await f.save(true, true)
   const messageRef = ref(await f.modelHit())
   t.mock.timers.tick(24 * 60 * 60 * 1000)
   assert.equal((await f.modelRead(messageRef)).isError, true)
   assert.equal(f.state.fetches, 0)
 })
 
-test('direct search sends excerpts only and keeps references and text out of MCP receipts', async (t) => {
+test('ordinary MCP search and detail calls do not use the notification route', async (t) => {
   const deliveries: Result[][] = []
   const f = await fixture(t, async (items) => {
     deliveries.push(items)
     return 'delivered'
   })
-  await f.save(false)
-  const r = await f.tool('search_messages', { ...queryInput, request_id: 'fixture-direct' })
-  assert.equal(r.structuredContent?.mode, 'direct')
-  assert.equal(r.structuredContent?.status, 'delivered')
-  assert.ok(!JSON.stringify(r).includes('message_ref'))
-  assert.ok(!JSON.stringify(r).includes('虚构软件'))
-  assert.equal(deliveries.length, 1)
-  const sent = deliveries[0][0]
-  assert.deepEqual(Object.keys(sent).sort(), ['channel', 'excerpt', 'link', 'time'])
-  assert.ok(sent.excerpt.endsWith('…'))
-  assert.ok(!JSON.stringify(sent).includes(ending))
+  const saved = await f.post('/api/rule', { id: '1', mode: 'all', alias: '', keywords: [] }, f.admin)
+  assert.equal(saved.statusCode, 200, saved.body)
+  const r = await f.tool('search_messages', queryInput)
+  assert.equal(r.structuredContent?.mode, 'inline')
+  assert.equal(r.structuredContent?.delivery, undefined)
+  const hit = r.structuredContent?.items?.[0]
+  assert.ok(hit && hit.excerpt.endsWith('…'))
+  assert.deepEqual((await f.modelRead(ref(hit))).structuredContent, detail(hit))
+  assert.deepEqual(deliveries, [])
 })

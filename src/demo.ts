@@ -5,6 +5,7 @@ export function demoSource(now = Math.floor(Date.now() / 1000)): Source {
   const channels = ['系统更新', '开源速递', '航天日志', '设计周刊', '受限示例'].map((title, i) => ({
     id: String(i + 1),
     title,
+    username: i === 0 ? 'system_news' : undefined,
     protected: i === 4,
   }))
   const topics = [

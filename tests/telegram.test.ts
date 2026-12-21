@@ -10,6 +10,7 @@ class Fake extends EventEmitter {
   member = true
   protected = false
   limited = false
+  activeUsernames = ['channel_news']
   auth(_: string, extra: object = {}) {
     this.emit('update', { _: 'updateAuthorizationState', authorization_state: { _, ...extra } })
   }
@@ -49,6 +50,7 @@ class Fake extends EventEmitter {
         return {
           status: { _: this.member ? 'chatMemberStatusMember' : 'chatMemberStatusLeft' },
           is_channel: true,
+          usernames: { active_usernames: this.activeUsernames, disabled_usernames: ['old_channel'] },
         }
       case 'getMessage':
         return msg(args.message_id)
@@ -177,10 +179,11 @@ test('restored sessions enumerate archived channels and reject chats, protected 
   client.auth('authorizationStateReady')
   await tick()
   assert.equal(source.auth().state, 'ready')
-  assert.deepEqual(
-    (await source.channels()).map((c) => c.id),
-    ['-1'],
-  )
+  const archived = await source.channels()
+  assert.deepEqual(archived.map((channel) => channel.id), ['-1'])
+  assert.equal(archived[0].username, 'channel_news')
+  client.activeUsernames = []
+  assert.equal((await source.channel('-1')).username, undefined)
   await assert.rejects(source.channel('-2'), Fault)
   const page = await source.page('-1', '', '3', 3)
   assert.deepEqual(

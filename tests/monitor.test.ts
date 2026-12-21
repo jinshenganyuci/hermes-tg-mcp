@@ -37,7 +37,7 @@ function fixture() {
       }
     },
   }
-  const rule: Rule = { id: '1', mode: 'keywords', alias: '别名', keywords: ['Debian'], allowModel: false }
+  const rule: Rule = { id: '1', mode: 'keywords', alias: '别名', keywords: ['Debian'] }
   const calls: string[] = []
   const create = () =>
     new Monitor(

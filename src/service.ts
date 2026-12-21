@@ -1,11 +1,10 @@
 import { DatabaseSync } from 'node:sqlite'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { Fault, type Audience, type Notify, type Rule, type Source } from './types.js'
 import { Search, formatResult, querySchema } from './search.js'
 import { Monitor } from './monitor.js'
-import { render } from './notify.js'
 
 const identifier = z.string().regex(/^-?[0-9]{1,20}$/)
 export const ruleSchema = z.strictObject({
@@ -13,16 +12,17 @@ export const ruleSchema = z.strictObject({
   alias: z.string().trim().max(64).default(''),
   mode: z.enum(['off', 'keywords', 'all']),
   keywords: z.array(z.string().trim().min(1).max(80)).max(32),
-  allowModel: z.boolean().default(false),
-  allowFullText: z.boolean().default(false),
-}).refine((rule) => !rule.allowFullText || rule.allowModel, '请先允许 Hermes 查询片段')
-export const messageSchema = z.strictObject({ message_ref: z.string().uuid() })
-export const mcpSchema = querySchema.extend({
-  request_id: z
-    .string()
-    .regex(/^[A-Za-z0-9._:-]{1,96}$/)
-    .optional(),
 })
+// Only restore aliases and monitoring settings from older databases.
+const storedRule = z.object(ruleSchema.shape)
+export const messageSchema = z.strictObject({ message_ref: z.string().uuid() })
+export const listSchema = z.strictObject({ q: z.string().trim().max(256).optional() })
+export const mcpSchema = querySchema.extend({
+  channels: z.array(z.string().trim().min(1).max(256)).min(1).max(10),
+})
+
+// Resolve handles only within the user's current membership. Never fetch a URL or join a chat.
+const handle = (name: string) => name.match(/^(?:@|(?:https?:\/\/)?t\.me\/(?:s\/)?)([a-z0-9_]+)\/?$/i)?.[1]?.toLowerCase()
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 
 export class Account {
@@ -34,13 +34,13 @@ export class Account {
     directory: string,
     readonly source: Source,
     readonly account: string,
-    private notify?: Notify,
+    notify?: Notify,
   ) {
     this.db = new DatabaseSync(join(directory, 'rules-' + hash(account) + '.sqlite'))
     this.db.exec(
-      'PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS rules(id TEXT PRIMARY KEY, rule TEXT NOT NULL); CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, fingerprint TEXT, reply TEXT, created INTEGER)',
+      'PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS rules(id TEXT PRIMARY KEY, rule TEXT NOT NULL)',
     )
-    this.search = new Search(source, this.rules)
+    this.search = new Search(source)
     this.monitor = new Monitor(this.db, source, this.rules, notify, formatResult)
     this.updateWatch()
     this.monitor.start()
@@ -58,7 +58,7 @@ export class Account {
     return this.db
       .prepare('SELECT rule FROM rules ORDER BY rowid')
       .all()
-      .map((row) => ruleSchema.parse(JSON.parse(String(row.rule))))
+      .map((row) => storedRule.parse(JSON.parse(String(row.rule))))
   }
   private requireAccount() {
     if (this.closed || this.source.auth().state !== 'ready' || this.source.auth().account !== this.account)
@@ -87,66 +87,43 @@ export class Account {
     const { message_ref } = messageSchema.parse(raw)
     return this.search.detail(message_ref, audience)
   }
+  async listChannels(q = '') {
+    this.requireAccount()
+    const channels = await this.source.channels()
+    this.requireAccount()
+    const aliases = new Map(this.rules().map((r) => [r.id, r.alias]))
+    const needle = q.trim().toLowerCase()
+    const username = handle(needle)
+    return channels
+      .filter((c) => !c.protected)
+      .map(({ id, title, username }) => ({
+        id, title, username, alias: aliases.get(id) || title, mode: 'inline', full_text: true,
+      }))
+      .filter((c) => username
+        ? c.username?.toLowerCase() === username
+        : [c.id, c.title, c.alias, c.username].some((s) => s?.toLowerCase().includes(needle)))
+  }
   async query(raw: z.input<typeof mcpSchema>) {
-    const { request_id, ...input } = mcpSchema.parse(raw)
-    const permissions = () =>
-      input.channels.map((id) => {
-        const rule = this.rules().find((r) => r.id === id)
-        if (!rule) throw new Fault('DENIED', '查询包含未获授权的频道', 403)
-        return rule.allowModel
+    this.requireAccount()
+    const input = mcpSchema.parse(raw)
+    if (input.channels.some((name) => !identifier.safeParse(name).success)) {
+      const available = await this.listChannels()
+      input.channels = input.channels.map((name) => {
+        if (identifier.safeParse(name).success) return name
+        const username = handle(name)
+        const matches = available.filter((c) => username
+          ? c.username?.toLowerCase() === username
+          : !/^(?:@|https?:|t\.me\/)/i.test(name) &&
+            [c.alias, c.title, c.username].some((s) => s?.trim().toLowerCase() === name.toLowerCase()))
+        if (!matches.length) throw new Fault('MISSING', '未找到已加入且可读取的频道，请用 list_channels 查找', 404)
+        if (matches.length > 1) throw new Fault('AMBIGUOUS', '频道重名，请用 list_channels 确认频道编号', 409)
+        return matches[0].id
       })
-    if (permissions().every(Boolean)) {
-      const page = await this.search.run(input, 'mcp')
-      if (!permissions().every(Boolean)) throw new Fault('DENIED', '访问范围已变化', 403)
-      return { ...page, mode: 'inline' }
     }
-    if (!this.notify) throw new Fault('WEBHOOK_REQUIRED', '当前频道仅允许直送，请先配置 Hermes 通知路由', 409)
-    if (!request_id) throw new Fault('REQUEST_ID', '直接投递必须传 request_id，重试应使用相同编号')
-    const fingerprint = hash(JSON.stringify(input)),
-      id = hash(request_id)
-    this.db.prepare('DELETE FROM requests WHERE created < ?').run(Date.now() - 86400000)
-    const prior = this.db.prepare('SELECT * FROM requests WHERE id=?').get(id)
-    if (prior) {
-      if (prior.fingerprint !== fingerprint) throw new Fault('CONFLICT', '请求编号已用于其他查询', 409)
-      return JSON.parse(String(prior.reply))
-    }
-    const delivery = randomUUID()
-    this.db
-      .prepare('INSERT INTO requests VALUES(?,?,?,?)')
-      .run(id, fingerprint, JSON.stringify({ mode: 'direct', status: 'unknown', delivery }), Date.now())
-    let started = false
-    try {
-      const { items, ...meta } = await this.search.run(input)
-      this.requireAccount()
-      const groups: (typeof items)[] = []
-      for (const item of items) {
-        const last = groups.at(-1)
-        if (!last || Buffer.byteLength(render([...last, item])) > 3000) groups.push([item])
-        else last.push(item)
-      }
-      let status = 'empty',
-        sent = 0
-      for (const [index, batch] of groups.entries()) {
-        this.requireAccount()
-        permissions()
-        for (const channelId of new Set(input.channels)) {
-          const target = await this.source.channel(channelId)
-          if (target.protected || target.id !== channelId) throw new Fault('DENIED', '投递权限已变化', 403)
-        }
-        this.requireAccount()
-        permissions()
-        started = true
-        status = await this.notify(batch, delivery + '-' + index)
-        if (status !== 'delivered') break
-        sent += batch.length
-      }
-      const reply = { ...meta, mode: 'direct', delivery, status, sent }
-      this.db.prepare('UPDATE requests SET reply=? WHERE id=?').run(JSON.stringify(reply), id)
-      return reply
-    } catch (e) {
-      if (!started && !this.closed) this.db.prepare('DELETE FROM requests WHERE id=?').run(id)
-      throw e
-    }
+    this.requireAccount()
+    const page = await this.search.run(input, 'mcp')
+    this.requireAccount()
+    return { ...page, mode: 'inline' }
   }
   async close() {
     await this.monitor.stop()

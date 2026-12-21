@@ -2,14 +2,15 @@
 import { computed, ref, watch } from 'vue'
 import {
   ArrowRight,
+  BellRing,
   CircleAlert,
   Fingerprint,
   KeyRound,
   LoaderCircle,
   LockKeyhole,
   QrCode,
-  Radio,
   RefreshCw,
+  Search,
   ShieldCheck,
   SlidersHorizontal,
 } from 'lucide-vue-next'
@@ -107,14 +108,12 @@ function cancelConfig() {
       <p class="overline">Hermes × Telegram</p>
       <h1 id="welcome-title">关注你的频道<span>重要更新，及时收到</span></h1>
       <p>
-        从已加入的 Telegram 频道挑选关注内容，在这里查询消息，也可让 Hermes
-        将符合规则的更新直接送到已绑定的平台。
+        搜索已加入的 Telegram 频道，按需查看原帖全文。为关注的频道开启监控后，Hermes 可将新帖提醒送到已绑定的平台。
       </p>
       <img src="/relay.svg" alt="" class="intro-art" width="560" height="330" />
       <div class="intro-footer">
-        <span><ShieldCheck :size="16" /> 按频道授权</span>
-        <span><SlidersHorizontal :size="16" /> 自定义监控</span>
-        <span><Radio :size="16" /> Hermes 直送</span>
+        <span><Search :size="16" /> 历史消息查询</span>
+        <span><BellRing :size="16" /> 频道监控</span>
       </div>
     </section>
 

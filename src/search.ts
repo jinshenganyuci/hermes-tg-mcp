@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { Fault, type Source, type Rule, type Post, type Result, type Channel, type Audience, type MessageDetail } from './types.js'
+import { Fault, type Source, type Post, type Result, type Channel, type Audience, type MessageDetail } from './types.js'
 
 export const querySchema = z.strictObject({
-  channels: z.array(z.string().max(64)).min(1).max(10),
+  channels: z.array(z.string().regex(/^-?[0-9]{1,20}$/)).min(1).max(10),
   q: z.string().trim().max(128).optional(),
   from: z.iso.date().optional(),
   to: z.iso.date().optional(),
@@ -34,17 +34,16 @@ type Stream = { id: string; next?: string; done: boolean; ids: string[] }
 type Saved = { key: string; streams: Stream[]; expires: number }
 type Reference = { account: string; channel: string; id: string; audience: Audience; expires: number }
 const lifetime = 10 * 60 * 1000
-const canRead = (rule: Rule, audience: Audience) =>
-  audience === 'admin' || (audience === 'mcp' && rule.allowModel && rule.allowFullText === true)
-
 export type Results = { items: Result[]; partial: boolean; issues: string[]; cursor?: string }
 export class Search {
   private saved = new Map<string, Saved>()
   private references = new Map<string, Reference>()
-  constructor(
-    private source: Source,
-    private rules: () => Rule[],
-  ) {}
+  constructor(private source: Source) {}
+  private async readable(id: string) {
+    const channel = await this.source.channel(id)
+    if (channel.id !== id || channel.protected) throw new Fault('DENIED', '频道无法读取', 403)
+    return channel
+  }
   revoke(channel: string) {
     for (const [key, ref] of this.references) if (ref.channel === channel) this.references.delete(key)
     for (const [key, page] of this.saved) if (page.streams.some((s) => s.id === channel)) this.saved.delete(key)
@@ -54,26 +53,19 @@ export class Search {
     const auth = this.source.auth()
     if (
       !ref || ref.audience !== audience || ref.expires <= Date.now() ||
-      auth.state !== 'ready' || auth.account !== ref.account ||
-      !this.rules().some((r) => r.id === ref.channel && canRead(r, audience))
+      auth.state !== 'ready' || auth.account !== ref.account
     ) throw new Fault('MESSAGE_REF', '全文引用已失效或没有访问权限，请重新查询', 403)
     if (!auth.connected) throw new Fault('OFFLINE', '请在 Telegram 恢复连接后重试', 409)
     return ref
   }
   async detail(key: string, audience: Audience): Promise<MessageDetail> {
     const ref = this.resolve(key, audience)
-    const membership = async () => {
-      const channel = await this.source.channel(ref.channel)
-      this.resolve(key, audience)
-      if (channel.id !== ref.channel || channel.protected) throw new Fault('DENIED', '频道无法读取', 403)
-      return channel
-    }
-    await membership()
+    await this.readable(ref.channel)
     this.resolve(key, audience)
     const post = await this.source.get(ref.channel, ref.id)
     if (!post || post.id !== ref.id || post.channelId !== ref.channel)
       throw new Fault('MISSING', '原帖已删除或不可用', 404)
-    const channel = await membership()
+    const channel = await this.readable(ref.channel)
     this.resolve(key, audience)
     const view = formatResult(channel, post)
     if (!view) throw new Fault('PROTECTED', '当前帖子受保护或没有可用链接', 403)
@@ -85,23 +77,11 @@ export class Search {
     const { channels, q = '', from, to, limit, cursor } = querySchema.parse(input)
     if (from && to && from > to) throw new Fault('DATE_RANGE', '起始日期晚于结束日期')
     const ids = [...new Set(channels)]
-    const access = () => {
-      const { account, state } = this.source.auth()
-      if (!account || state !== 'ready') throw new Fault('LOGIN', '请先登录', 409)
-      const rules = this.rules()
-      return JSON.stringify([
-        account,
-        ids.map((id) => {
-          const rule = rules.find((r) => r.id === id)
-          if (!rule) throw new Fault('DENIED', '频道未授权', 403)
-          return rule
-        }),
-        q,
-        from,
-        to,
-      ])
-    }
-    const key = access()
+    const { account, state, connected } = this.source.auth()
+    if (!account || state !== 'ready') throw new Fault('LOGIN', '请先登录', 409)
+    if (!connected) throw new Fault('OFFLINE', '请在 Telegram 恢复连接后重试', 409)
+    const key = JSON.stringify([account, audience, ids, q, from, to])
+    const matched = new Set<string>()
     const references: Array<{ result: Result; channel: string; id: string }> = []
     for (const [k, v] of this.saved) if (v.expires < Date.now()) this.saved.delete(k)
     const old = cursor ? this.saved.get(cursor) : undefined
@@ -122,9 +102,7 @@ export class Search {
     const advance = async (s: Stream) => {
       if (heads.has(s)) return
       try {
-        if (!members.has(s.id)) members.set(s.id, await this.source.channel(s.id))
-        const c = members.get(s.id)!
-        if (c.protected) throw new Fault('PROTECTED', '频道内容受保护')
+        if (!members.has(s.id)) members.set(s.id, await this.readable(s.id))
         for (;;) {
           if (!s.ids.length && s.done) return
           if (Date.now() - started > 15000 || budget <= 0) {
@@ -157,6 +135,7 @@ export class Search {
           s.ids.shift()
         }
       } catch (e) {
+        if (ids.length === 1 && e instanceof Fault) throw e
         s.ids = []
         s.done = true
         issues.add(
@@ -177,20 +156,22 @@ export class Search {
       const post = heads.get(top)!
       const hit = formatResult(members.get(top.id)!, post)
       if (hit) {
+        matched.add(top.id)
         items.push(hit)
         if (audience && post.text.trim()) references.push({ result: hit, channel: top.id, id: post.id })
       } else issues.add('已略过受限制或无可用链接的帖子')
       heads.delete(top)
       top.ids.shift()
     }
-    if (access() !== key) throw new Fault('DENIED', '访问权限已变化', 403)
+    // Membership or content protection can change while Telegram is returning history.
+    await Promise.all([...matched].map((id) => this.readable(id)))
+    const auth = this.source.auth()
+    if (auth.account !== account || auth.state !== 'ready' || !auth.connected)
+      throw new Fault('DENIED', '账号连接状态已变化，请重新查询', 403)
     if (audience && references.length) {
-      const account = this.source.auth().account!
-      const allowed = new Set(this.rules().filter((r) => canRead(r, audience)).map((r) => r.id))
       const now = Date.now()
       for (const [k, ref] of this.references) if (ref.expires <= now) this.references.delete(k)
       for (const { result, channel, id } of references) {
-        if (!allowed.has(channel)) continue
         if (this.references.size >= 2000) this.references.delete(this.references.keys().next().value!)
         result.message_ref = randomUUID()
         this.references.set(result.message_ref, { account, channel, id, audience, expires: now + lifetime })

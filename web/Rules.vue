@@ -13,19 +13,16 @@ import {
   Radio,
   Save,
   Search,
-  ShieldCheck,
 } from 'lucide-vue-next'
 import { api, messageOf, type Channel, type Rule } from './api'
+import { matchesChannel } from './channel'
 
 type Entry = Channel & { available: boolean }
-type Filter = 'all' | 'allowed' | 'unconfigured'
+type Filter = 'all' | 'monitoring'
 type Draft = {
-  enabled: boolean
   alias: string
   mode: Rule['mode']
   keywords: string
-  allowModel: boolean
-  allowFullText: boolean
 }
 const props = defineProps<{
   channels: Channel[]
@@ -42,8 +39,7 @@ const props = defineProps<{
 const emit = defineEmits<{ 'clear-focus': [] }>()
 const filters = [
   { id: 'all', text: '全部' },
-  { id: 'allowed', text: '已授权' },
-  { id: 'unconfigured', text: '未授权' },
+  { id: 'monitoring', text: '监控中' },
 ] as const
 const modes = [
   { id: 'off', title: '仅查询', hint: '关闭频道监控', icon: Search },
@@ -60,6 +56,10 @@ const success = ref('')
 const error = ref('')
 const confirmRemoval = ref(false)
 const ruleMap = computed(() => new Map(props.rules.map((rule) => [rule.id, rule])))
+function isMonitoring(id: string) {
+  const rule = ruleMap.value.get(id)
+  return !!rule && rule.mode !== 'off'
+}
 const entries = computed<Entry[]>(() => {
   const current: Entry[] = props.channels.map((channel) => ({ ...channel, available: true }))
   const ids = new Set(current.map((channel) => channel.id))
@@ -76,47 +76,34 @@ const entries = computed<Entry[]>(() => {
   ]
 })
 const visible = computed(() => {
-  const needle = query.value.trim().toLocaleLowerCase()
   return entries.value.filter((channel) => {
     const rule = ruleMap.value.get(channel.id)
-    if (filter.value === 'allowed' && !rule) return false
-    if (filter.value === 'unconfigured' && rule) return false
-    if (!needle) return true
-    return [channel.title, channel.id, rule?.alias].some((value) =>
-      value?.toLocaleLowerCase().includes(needle),
-    )
+    if (filter.value === 'monitoring' && !isMonitoring(channel.id)) return false
+    return matchesChannel(channel, rule?.alias, query.value)
   })
 })
 const current = computed(() => entries.value.find((channel) => channel.id === selectedId.value))
 const saved = computed(() => ruleMap.value.get(selectedId.value))
 const editable = computed(() => !!current.value?.available && !current.value.protected)
 const emptyDraft = (): Draft => ({
-  enabled: false,
   alias: '',
   mode: 'off',
   keywords: '',
-  allowModel: false,
-  allowFullText: false,
 })
 const draft = ref<Draft>(emptyDraft())
 const fingerprint = (value: Draft) => JSON.stringify(value)
 const baseline = ref(fingerprint(draft.value))
 const dirty = computed(() => fingerprint(draft.value) !== baseline.value)
 const savedFingerprint = computed(() => JSON.stringify(saved.value))
-const canApply = computed(
-  () => dirty.value && ((draft.value.enabled && editable.value) || (!draft.value.enabled && !!saved.value)),
-)
+const canApply = computed(() => dirty.value && editable.value)
 
 function resetDraft() {
   const rule = saved.value
   draft.value = rule
     ? {
-        enabled: true,
         alias: rule.alias,
         mode: rule.mode,
         keywords: rule.keywords.join('\n'),
-        allowModel: rule.allowModel,
-        allowFullText: rule.allowModel && rule.allowFullText === true,
       }
     : emptyDraft()
   baseline.value = fingerprint(draft.value)
@@ -135,13 +122,6 @@ watch(
 watch(savedFingerprint, () => {
   if (!dirty.value || busy.value) resetDraft()
 })
-watch(
-  () => draft.value.allowModel,
-  (allowed) => {
-    if (!allowed) draft.value.allowFullText = false
-  },
-  { flush: 'sync' },
-)
 watch(
   entries,
   (items) => {
@@ -175,7 +155,9 @@ function description(channel: Entry) {
   if (channel.protected) return '内容受保护'
   if (!channel.available) return '当前未在频道列表中'
   const rule = ruleMap.value.get(channel.id)
-  return rule?.alias ? channel.title : rule ? modeLabels[rule.mode] : '未授权'
+  const original = rule?.alias ? channel.title : ''
+  const handle = channel.username ? '@' + channel.username : ''
+  return [original, handle].filter(Boolean).join(' · ') || modeLabels[rule?.mode ?? 'off']
 }
 
 async function select(id: string) {
@@ -192,14 +174,9 @@ function revert() {
   success.value = ''
 }
 
-async function apply(removeConfirmed = false) {
+async function apply() {
   const channel = current.value
   if (!channel || busy.value || !canApply.value) return
-  const removing = !draft.value.enabled && !!saved.value
-  if (removing && !removeConfirmed) {
-    confirmRemoval.value = true
-    return
-  }
   success.value = ''
   error.value = ''
   const keywords =
@@ -214,7 +191,6 @@ async function apply(removeConfirmed = false) {
         )
       : []
   if (
-    draft.value.enabled &&
     draft.value.mode === 'keywords' &&
     (keywords.length === 0 || keywords.length > 32 || keywords.some((word) => word.length > 80))
   ) {
@@ -226,18 +202,37 @@ async function apply(removeConfirmed = false) {
     alias: draft.value.alias.trim(),
     mode: draft.value.mode,
     keywords,
-    allowModel: draft.value.allowModel,
-    allowFullText: draft.value.allowModel && draft.value.allowFullText,
   }
   busy.value = true
   try {
-    if (removing) await api.removeRule(channel.id)
+    if (update.mode === 'off' && !update.alias) await api.removeRule(channel.id)
     else await api.saveRule(update)
     baseline.value = fingerprint(draft.value)
     confirmRemoval.value = false
     await props.refresh()
-    if (current.value?.id === channel.id)
-      success.value = removing ? '已取消频道授权及监控。' : '频道规则已保存。'
+    if (current.value?.id === channel.id) success.value = '频道规则已保存。'
+  } catch (failure) {
+    if (!props.handleAccess(failure)) error.value = messageOf(failure)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function removeUnavailableRule() {
+  const channel = current.value
+  if (!channel || editable.value || !saved.value || busy.value) return
+  if (!confirmRemoval.value) {
+    confirmRemoval.value = true
+    return
+  }
+  busy.value = true
+  error.value = ''
+  success.value = ''
+  try {
+    await api.removeRule(channel.id)
+    confirmRemoval.value = false
+    await props.refresh()
+    if (current.value?.id === channel.id) success.value = '已移除频道规则。'
   } catch (failure) {
     if (!props.handleAccess(failure)) error.value = messageOf(failure)
   } finally {
@@ -252,7 +247,7 @@ async function apply(removeConfirmed = false) {
       <header class="panel-head">
         <div>
           <h2 id="channels-title">Telegram 频道</h2>
-          <p>选择一个频道，查看或修改授权。</p>
+          <p>选择一个频道设置别名或监控。</p>
         </div>
         <span class="tag">{{ entries.length }} 个频道</span>
       </header>
@@ -260,9 +255,9 @@ async function apply(removeConfirmed = false) {
         <div class="list-toolbar" v-if="entries.length">
           <label class="input-search"
             ><Search :size="16" /><span class="sr-only">查找频道</span
-            ><input v-model="query" class="input" type="search" placeholder="查找频道名称或别名"
+            ><input v-model="query" class="input" type="search" placeholder="频道名、别名、@用户名或链接"
           /></label>
-          <div class="filters" aria-label="授权状态筛选">
+          <div class="filters" aria-label="监控状态筛选">
             <button
               v-for="item in filters"
               :key="item.id"
@@ -300,8 +295,8 @@ async function apply(removeConfirmed = false) {
               ><strong :title="nameFor(channel)">{{ nameFor(channel) }}</strong
               ><small :title="description(channel)">{{ description(channel) }}</small></span
             >
-            <span v-if="ruleMap.has(channel.id) && !channel.protected" class="tag tag-success channel-status"
-              >已授权</span
+            <span v-if="isMonitoring(channel.id)" class="tag tag-success"
+              >监控中</span
             >
             <ChevronRight class="channel-chevron" :size="15" />
           </button>
@@ -316,7 +311,7 @@ async function apply(removeConfirmed = false) {
               loading
                 ? 'Telegram 已登录，正在加载主列表和归档频道。'
                 : entries.length
-                  ? '试试其他名称或授权状态。'
+                  ? '试试其他频道名称或筛选条件。'
                   : '频道会在加入 Telegram 后出现在这里。'
             }}
           </p>
@@ -328,22 +323,20 @@ async function apply(removeConfirmed = false) {
       <header class="panel-head">
         <div>
           <h2 id="rule-title">{{ current ? nameFor(current) : '频道规则' }}</h2>
-          <p>{{ current ? '管理消息查询权限与监控方式。' : '在列表中选择一个频道。' }}</p>
+          <p>{{ current ? '频道默认可查，按需设置别名和监控。' : '在列表中选择一个频道。' }}</p>
         </div>
         <span
           v-if="current"
           class="tag"
           :class="
-            saved && editable ? 'tag-success' : current.protected || !current.available ? 'tag-warning' : ''
+            current.protected || !current.available ? 'tag-warning' : isMonitoring(current.id) ? 'tag-success' : ''
           "
           >{{
             current.protected
               ? '内容受保护'
               : !current.available
                 ? '当前不可读取'
-                : saved
-                  ? '已授权'
-                  : '未授权'
+                : modeLabels[saved?.mode ?? 'off']
           }}</span
         >
       </header>
@@ -351,29 +344,17 @@ async function apply(removeConfirmed = false) {
         <div class="empty">
           <span class="empty-icon"><Radio :size="23" /></span>
           <h3>尚未选择频道</h3>
-          <p>在此配置频道别名、消息查询权限和监控。</p>
+          <p>可为频道设置别名，也可以只监控指定关键词。</p>
         </div>
       </div>
       <form v-else class="panel-body channel-detail" @submit.prevent="apply()">
         <div v-if="current.protected" class="notice notice-warn">
-          <LockKeyhole :size="16" />此频道使用了 Telegram 内容保护，无法添加到查询和监控。
+          <LockKeyhole :size="16" />此频道使用了 Telegram 内容保护，无法查询或监控。
         </div>
         <div v-else-if="!current.available" class="notice notice-warn">
-          <CircleAlert :size="16" />当前频道列表中没有此频道。可以刷新列表，或取消已有授权。
+          <CircleAlert :size="16" />当前频道列表中没有此频道。可以刷新列表或移除此频道的规则。
         </div>
-        <label v-if="editable || saved" class="option permission-option">
-          <input
-            v-model="draft.enabled"
-            type="checkbox"
-            :disabled="busy || (draft.enabled === false && !editable && !saved)"
-            @change="confirmRemoval = false"
-          />
-          <span
-            ><strong>授权查询此频道</strong
-            ><small>允许管理台和 Hermes 查询已授权的频道。取消授权也会关闭此频道的监控。</small></span
-          >
-        </label>
-        <fieldset v-if="editable && draft.enabled" class="editor-fields" :disabled="busy">
+        <fieldset v-if="editable" class="editor-fields" :disabled="busy">
           <label class="field"
             ><span class="field-title">频道别名 <span class="optional">可选</span></span
             ><input v-model="draft.alias" class="input" maxlength="64" placeholder="保留 Telegram 频道原名"
@@ -400,37 +381,24 @@ async function apply(removeConfirmed = false) {
             ></textarea
             ><span class="helper">任一关键词匹配即记为命中。最多 32 个，每个最多 80 字符。</span></label
           >
-          <label class="option permission-option">
-            <input v-model="draft.allowModel" type="checkbox" />
-            <span
-              ><strong>允许查询片段进入 Hermes 模型</strong
-              ><small
-                >默认关闭，查询结果直送已绑定的平台。开启后，Hermes 模型可以读取帖子的简短片段。</small
-              ></span
-            >
-          </label>
-          <label v-if="draft.allowModel" class="option permission-option">
-            <input v-model="draft.allowFullText" type="checkbox" />
-            <span
-              ><strong>允许 Hermes 按需读取全文</strong
-              ><small>默认关闭。仅在频道及相关内容允许这样使用时开启。网页查看全文不需要此权限。</small></span
-            >
-          </label>
-          <div v-if="demo && (draft.mode !== 'off' || !draft.allowModel)" class="notice">
+          <p v-if="isMonitoring(current.id) && draft.mode === 'off'" class="helper">
+            关闭监控会清除本频道的命中记录。
+          </p>
+          <div v-if="demo && draft.mode !== 'off'" class="notice">
             <Info :size="16" />演示环境可保存规则，但不会向外部平台发送消息。
           </div>
-          <div v-else-if="!webhook && (draft.mode !== 'off' || !draft.allowModel)" class="notice notice-warn">
-            <CircleAlert :size="16" />监控命中可在管理台查看。推送及 Hermes 查询直送需要配置通知通道。
+          <div v-else-if="!webhook && draft.mode !== 'off'" class="notice notice-warn">
+            <CircleAlert :size="16" />监控命中可在管理台查看。要接收推送，请先配置通知通道。
           </div>
         </fieldset>
         <div v-if="confirmRemoval" class="notice notice-warn" role="status">
-          <CircleAlert :size="16" />取消授权后，管理台和 Hermes 将无法继续查询此频道。本频道的监控也会停止。
+          <CircleAlert :size="16" />移除规则会清除该频道的别名和监控记录。
         </div>
         <div v-if="error" class="notice notice-error" role="alert"><CircleAlert :size="16" />{{ error }}</div>
         <div v-if="success" class="notice notice-good" role="status"><Check :size="16" />{{ success }}</div>
         <div v-if="editable || saved" class="panel-actions">
           <button
-            v-if="dirty && !confirmRemoval"
+            v-if="dirty && editable"
             type="button"
             class="button button-quiet"
             :disabled="busy"
@@ -448,15 +416,15 @@ async function apply(removeConfirmed = false) {
             返回
           </button>
           <button
-            v-if="confirmRemoval"
+            v-if="!editable && saved"
             type="button"
             class="button button-secondary button-danger button-primary"
             :disabled="busy"
-            @click="apply(true)"
+            @click="removeUnavailableRule"
           >
-            <LoaderCircle v-if="busy" class="spinning" :size="16" />确认取消授权
+            <LoaderCircle v-if="busy" class="spinning" :size="16" />{{ confirmRemoval ? '确认移除规则' : '移除规则' }}
           </button>
-          <button v-else class="button button-primary" :disabled="!canApply || busy">
+          <button v-if="editable" class="button button-primary" :disabled="!canApply || busy">
             <LoaderCircle v-if="busy" class="spinning" :size="16" /><Save v-else :size="16" />{{
               busy ? '保存中…' : '保存规则'
             }}

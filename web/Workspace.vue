@@ -15,15 +15,16 @@ const props = defineProps<{
 }>()
 
 const sections = [
-  { id: 'rules', label: '频道与规则', icon: ListFilter },
   { id: 'query', label: '消息查询', icon: Search },
+  { id: 'rules', label: '频道与规则', icon: ListFilter },
   { id: 'monitoring', label: '监控状态', icon: Radio },
 ] as const
-const section = ref<(typeof sections)[number]['id']>('rules')
+const section = ref<(typeof sections)[number]['id']>('query')
 const channels = ref<Channel[]>([])
 const loading = ref(false)
 const channelsError = ref('')
 const preselectedRule = ref('')
+const readableCount = computed(() => channels.value.filter((channel) => !channel.protected).length)
 const monitoringCount = computed(() => props.status.rules.filter((rule) => rule.mode !== 'off').length)
 
 async function loadChannels() {
@@ -63,7 +64,7 @@ watch(
       <div>
         <p class="overline">频道工作台</p>
         <h1>Telegram 频道管理</h1>
-        <p>管理获准查询的频道、更新提醒和消息投递状态。</p>
+        <p>查询已加入频道的消息，也可为关注的频道开启更新提醒。</p>
       </div>
       <button
         class="button button-secondary button-small"
@@ -93,8 +94,8 @@ watch(
       <section class="tile">
         <span class="tile-icon"><ListFilter :size="21" /></span>
         <div>
-          <strong>{{ status.rules.length }}</strong
-          ><span>已授权频道</span>
+          <strong>{{ loading && !channels.length ? '…' : readableCount }}</strong
+          ><span>可查询频道</span>
         </div>
       </section>
       <section class="tile">
@@ -149,7 +150,6 @@ watch(
         :rules="status.rules"
         :demo="status.demo"
         :handle-access="handleAccess"
-        @open-rules="section = 'rules'"
       />
       <Monitoring
         v-else

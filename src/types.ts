@@ -5,14 +5,12 @@ export type Auth = {
   error?: string
   account?: string
 }
-export type Channel = { id: string; title: string; protected: boolean }
+export type Channel = { id: string; title: string; username?: string; protected: boolean }
 export type Rule = {
   id: string
   alias: string
   mode: 'off' | 'all' | 'keywords'
   keywords: string[]
-  allowModel: boolean
-  allowFullText?: boolean
 }
 // Telegram IDs are decimal strings, time is Unix seconds. Message ID is TDLib's ID, not the post URL segment.
 export type Post = {

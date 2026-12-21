@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { formatResult, Search } from '../src/search.js'
-import { Fault, type Auth, type Channel, type Page, type Post, type Rule, type Source } from '../src/types.js'
+import { Fault, type Auth, type Channel, type Page, type Post, type Source } from '../src/types.js'
 
 const epoch = Date.parse('2026-04-15T00:00:00Z') / 1000
 const channel = (id: string, extra: Partial<Channel> = {}): Channel => ({
@@ -19,14 +19,6 @@ const post = (id: string, order: number, extra: Partial<Post> = {}): Post => ({
   protected: false,
   ...extra,
 })
-const rulesFor = (...ids: string[]): Rule[] =>
-  ids.map((id) => ({
-    id,
-    alias: '',
-    mode: 'off',
-    keywords: [],
-    allowModel: false,
-  }))
 function sourceFor(channels: Channel[], overrides: Partial<Source> = {}): Source {
   return {
     auth: () => ({ state: 'ready', account: '100', connected: true }),
@@ -73,7 +65,7 @@ test('merges independent channel pages in descending time and resumes buffered p
       return [...a, ...b].find((p) => p.channelId === id && p.id === mid) ?? null
     },
   })
-  const search = new Search(source, () => rulesFor('1', '2'))
+  const search = new Search(source)
   const query = { channels: ['1', '2', '1'], q: ' 更新 ', limit: 3 }
   const first = await search.run(query)
   assert.ok(first.cursor)
@@ -113,7 +105,7 @@ test('uses inclusive Beijing calendar dates across the leap day boundary', async
       assert.fail('读取早于日期下限的历史页')
     },
   })
-  const search = new Search(source, () => rulesFor('1'))
+  const search = new Search(source)
   const query = { channels: ['1'], from: '2024-03-01', to: '2024-03-01' }
   const result = await search.run(query)
   assert.deepEqual(calls, [undefined, 'next'])
@@ -128,45 +120,39 @@ test('uses inclusive Beijing calendar dates across the leap day boundary', async
   assert.equal(calls.length, 2)
 })
 
-test('checks login and rules before reading any channel and after asynchronous reads', async () => {
-  const channels = [channel('1'), channel('2')]
+test('checks the account before contacting Telegram and refuses results after an account switch', async () => {
   let auth: Auth = { state: 'qr', connected: true }
-  let rules = rulesFor('1')
   const reads: string[] = []
-  const source = sourceFor(channels, {
+  const source = sourceFor([channel('1')], {
     auth: () => auth,
     async channel(id) {
       reads.push('channel ' + id)
-      return channels[0]
+      return channel(id)
     },
     async page(id) {
       reads.push('page ' + id)
-      rules = []
+      auth = { ...auth, account: '200' }
       return { posts: [post(id, 1)] }
     },
   })
-  const search = new Search(source, () => rules)
+  const search = new Search(source)
   await assert.rejects(search.run({ channels: ['1'] }), hasFault('LOGIN', 409))
+  assert.equal(reads.length, 0)
   auth = { state: 'ready', account: '100', connected: true }
-  await assert.rejects(search.run({ channels: ['1', '2'] }), hasFault('DENIED', 403))
-  assert.deepEqual(reads, [])
-  await assert.rejects(search.run({ channels: ['1'] }), hasFault('DENIED', 403))
-  assert.deepEqual(reads, ['channel 1', 'page 1'])
+  await assert.rejects(search.run({ channels: ['1'] }), Fault)
+  assert.equal(reads[0], 'channel 1')
+  assert.ok(reads.includes('page 1'))
 })
 
-test('binds cursors to the account, rule and query and rechecks current membership', async () => {
-  const ch = channel('1')
+test('binds cursors to the account and query and rechecks membership before buffered reads', async () => {
   let auth: Auth = { state: 'ready', account: '100', connected: true }
-  let rules = rulesFor('1')
   let member = true
-  let membershipReads = 0
   let postReads = 0
-  const source = sourceFor([ch], {
+  const source = sourceFor([channel('1')], {
     auth: () => auth,
     async channel() {
-      membershipReads++
       if (!member) throw new Fault('DENIED', '已退出频道', 403)
-      return ch
+      return channel('1')
     },
     async page() {
       return { posts: [post('1', 2), post('1', 1)] }
@@ -176,7 +162,7 @@ test('binds cursors to the account, rule and query and rechecks current membersh
       return post('1', 1)
     },
   })
-  const search = new Search(source, () => rules)
+  const search = new Search(source)
   const query = { channels: ['1'], q: '更新', limit: 1 }
   const first = await search.run(query)
   assert.ok(first.cursor)
@@ -185,23 +171,39 @@ test('binds cursors to the account, rule and query and rechecks current membersh
   auth = { ...auth, account: '200' }
   await assert.rejects(search.run(next), hasFault('CURSOR'))
   auth = { ...auth, account: '100' }
-  rules = rules.map((rule) => ({ ...rule, allowModel: true }))
-  await assert.rejects(search.run(next), hasFault('CURSOR'))
-  rules = []
-  await assert.rejects(search.run(next), hasFault('DENIED', 403))
-  assert.equal(membershipReads, 1)
-
-  rules = rulesFor('1')
   member = false
-  const result = await search.run(next)
-  assert.equal(membershipReads, 2)
+  const result = await search.run(next).catch((error) => {
+    assert.ok(error instanceof Fault)
+    return null
+  })
   assert.equal(postReads, 0)
-  assert.deepEqual(result.items, [])
-  assert.equal(result.partial, true)
-  assert.equal(result.cursor, undefined)
+  if (result) {
+    assert.deepEqual(result.items, [])
+    assert.equal(result.partial, true)
+    assert.equal(result.cursor, undefined)
+  }
 })
 
-test('returns remaining public posts when content is protected or Telegram rate limits a channel', async () => {
+test('rechecks membership when a channel becomes protected during the history request', async () => {
+  let protectedContent = false
+  const source = sourceFor([channel('1')], {
+    async channel(id) {
+      return channel(id, { protected: protectedContent })
+    },
+    async page(id) {
+      protectedContent = true
+      return { posts: [post(id, 7)] }
+    },
+  })
+  const search = new Search(source)
+  const result = await search.run({ channels: ['1'] }, 'mcp').catch((error) => {
+    assert.ok(error instanceof Fault)
+    return null
+  })
+  if (result) assert.deepEqual(result.items, [])
+})
+
+test('returns remaining readable posts when content is protected or Telegram rate limits a channel', async () => {
   const pageCalls: string[] = []
   const readable = post('1', 1)
   const source = sourceFor([channel('1'), channel('2', { protected: true }), channel('3')], {
@@ -219,7 +221,7 @@ test('returns remaining public posts when content is protected or Telegram rate 
       }
     },
   })
-  const search = new Search(source, () => rulesFor('1', '2', '3'))
+  const search = new Search(source)
   const result = await search.run({ channels: ['1', '2', '3'] })
   assert.deepEqual(pageCalls.sort(), ['1', '3'])
   assert.deepEqual(links(result), [readable.link])

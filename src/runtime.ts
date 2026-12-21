@@ -107,13 +107,7 @@ export class Runtime {
         await old.close()
       }
       if (!this.active && state === 'ready' && account) {
-        const a = new Account(this.dir, this.source, account, this.notify)
-        if (this.demo && !a.rules().length && !existsSync(join(this.dir, 'initialized'))) {
-          for (const id of ['1', '2', '3'])
-            await a.save({ id, mode: 'off', alias: '', keywords: [], allowModel: true, allowFullText: true })
-          writeFileSync(join(this.dir, 'initialized'), 'ok')
-        }
-        this.active = a
+        this.active = new Account(this.dir, this.source, account, this.notify)
       }
     } catch {
       this.failure = true

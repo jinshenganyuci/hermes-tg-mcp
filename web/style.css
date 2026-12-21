@@ -776,30 +776,6 @@ svg {
   font-size: 11px;
   line-height: 1.35;
 }
-.option {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  font-size: 13px;
-  line-height: 1.5;
-  cursor: pointer;
-}
-.option strong,
-.option small {
-  display: block;
-}
-.option small {
-  color: var(--muted);
-  font-size: 12px;
-  margin-top: 3px;
-}
-.option input {
-  accent-color: var(--accent);
-  margin-top: 3px;
-  height: 15px;
-  width: 15px;
-  flex-shrink: 0;
-}
 .panel-actions {
   display: flex;
   flex-wrap: wrap;
@@ -966,6 +942,11 @@ svg {
 .query-filter {
   display: flex;
   margin-bottom: 8px;
+}
+.clear-channel-selection {
+  justify-self: start;
+  margin-top: 6px;
+  font-size: 12px;
 }
 .channel-chip span {
   overflow-wrap: anywhere;
