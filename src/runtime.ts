@@ -26,6 +26,7 @@ export class Runtime {
     private factory: Factory,
     readonly notify?: Notify,
     readonly demo = false,
+    private downloadRoot = 'downloads',
   ) {
     if (master.length !== 32) throw Error('Invalid master key')
     this.enc = Buffer.from(hkdfSync('sha256', master, '', 'api-key', 32))
@@ -107,7 +108,7 @@ export class Runtime {
         await old.close()
       }
       if (!this.active && state === 'ready' && account) {
-        this.active = new Account(this.dir, this.source, account, this.notify)
+        this.active = new Account(this.dir, this.source, account, this.notify, this.downloadRoot)
       }
     } catch {
       this.failure = true

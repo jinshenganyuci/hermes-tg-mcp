@@ -22,7 +22,7 @@ async function main() {
   const runtime = new Runtime(
     demo ? 'data/demo' : 'data/live',
     Buffer.from(read('master.key'), 'hex'),
-    demo ? () => demoSource() : createTelegram,
+    demo ? ({ directory }) => demoSource(undefined, directory) : createTelegram,
     notify,
     demo,
   )

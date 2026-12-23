@@ -1,6 +1,6 @@
 services:
   channels:
-    image: ${TG_IMAGE:-hermes-tg-mcp:0.3.0}
+    image: ${TG_IMAGE:-hermes-tg-mcp:0.4.0}
     build:
       context: .
     platform: linux/amd64
@@ -19,6 +19,7 @@ services:
       - "${TG_BIND:?set TG_BIND}:${TG_PORT:-18876}:8787"
     volumes:
       - ./data:/app/data
+      - ./downloads:/app/downloads
       - ./secrets:/app/secrets:ro
     logging:
       driver: json-file

@@ -5,6 +5,8 @@ dist/
 !.env.example
 secrets/
 data/
+downloads/
+__pycache__/
 *.pem
 *.key
 *.log

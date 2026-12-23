@@ -5,6 +5,7 @@ import { z } from 'zod'
 import { Fault, type Audience, type Notify, type Rule, type Source } from './types.js'
 import { Search, formatResult, querySchema } from './search.js'
 import { Monitor } from './monitor.js'
+import { Downloads } from './downloads.js'
 
 const identifier = z.string().regex(/^-?[0-9]{1,20}$/)
 export const ruleSchema = z.strictObject({
@@ -28,6 +29,7 @@ const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 export class Account {
   private readonly db: DatabaseSync
   readonly search: Search
+  readonly downloads: Downloads
   readonly monitor: Monitor
   private closed = false
   constructor(
@@ -35,12 +37,14 @@ export class Account {
     readonly source: Source,
     readonly account: string,
     notify?: Notify,
+    root = 'downloads',
   ) {
     this.db = new DatabaseSync(join(directory, 'rules-' + hash(account) + '.sqlite'))
     this.db.exec(
       'PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS rules(id TEXT PRIMARY KEY, rule TEXT NOT NULL)',
     )
     this.search = new Search(source)
+    this.downloads = new Downloads(source, account, this.search, root, join(directory, 'tdlib', 'files'))
     this.monitor = new Monitor(this.db, source, this.rules, notify, formatResult)
     this.updateWatch()
     this.monitor.start()
@@ -103,7 +107,7 @@ export class Account {
         ? c.username?.toLowerCase() === username
         : [c.id, c.title, c.alias, c.username].some((s) => s?.toLowerCase().includes(needle)))
   }
-  async query(raw: z.input<typeof mcpSchema>) {
+  async query(raw: z.input<typeof mcpSchema>, filesOnly = false) {
     this.requireAccount()
     const input = mcpSchema.parse(raw)
     if (input.channels.some((name) => !identifier.safeParse(name).success)) {
@@ -121,11 +125,12 @@ export class Account {
       })
     }
     this.requireAccount()
-    const page = await this.search.run(input, 'mcp')
+    const page = await this.search.run(input, 'mcp', filesOnly)
     this.requireAccount()
     return { ...page, mode: 'inline' }
   }
   async close() {
+    await this.downloads.close()
     await this.monitor.stop()
     this.closed = true
     this.db.close()

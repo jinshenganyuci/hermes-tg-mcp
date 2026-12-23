@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { Fault, type Source, type Post, type Result, type Channel, type Audience, type MessageDetail } from './types.js'
+import { Fault, type Source, type Post, type Result, type Channel, type Audience, type MessageDetail, type Attachment } from './types.js'
 
 export const querySchema = z.strictObject({
   channels: z.array(z.string().regex(/^-?[0-9]{1,20}$/)).min(1).max(10),
@@ -33,11 +33,13 @@ export function formatResult(c: Channel, p: Post): Result | null {
 type Stream = { id: string; next?: string; done: boolean; ids: string[] }
 type Saved = { key: string; streams: Stream[]; expires: number }
 type Reference = { account: string; channel: string; id: string; audience: Audience; expires: number }
+export type FileRef = Reference & { file: Attachment }
 const lifetime = 10 * 60 * 1000
 export type Results = { items: Result[]; partial: boolean; issues: string[]; cursor?: string }
 export class Search {
   private saved = new Map<string, Saved>()
   private references = new Map<string, Reference>()
+  private files = new Map<string, FileRef>()
   constructor(private source: Source) {}
   private async readable(id: string) {
     const channel = await this.source.channel(id)
@@ -45,6 +47,7 @@ export class Search {
     return channel
   }
   revoke(channel: string) {
+    for (const [key, ref] of this.files) if (ref.channel === channel) this.files.delete(key)
     for (const [key, ref] of this.references) if (ref.channel === channel) this.references.delete(key)
     for (const [key, page] of this.saved) if (page.streams.some((s) => s.id === channel)) this.saved.delete(key)
   }
@@ -73,16 +76,25 @@ export class Search {
     const text = post.text.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0B-\x1F\x7F-\x9F\u202A-\u202E\u2066-\u2069]/g, '')
     return { channel: view.channel, time: view.time, text, link: view.link }
   }
-  async run(input: z.input<typeof querySchema>, audience?: Audience): Promise<Results> {
+  fileRef(key: string): FileRef {
+    const ref = this.files.get(key)
+    if (!ref || ref.expires <= Date.now() || ref.account !== this.source.auth().account)
+      throw new Fault('FILE_REF', '附件引用已失效，请重新搜索文件', 403)
+    return ref
+  }
+  async run(input: z.input<typeof querySchema>, audience?: Audience, filesOnly = false): Promise<Results> {
     const { channels, q = '', from, to, limit, cursor } = querySchema.parse(input)
     if (from && to && from > to) throw new Fault('DATE_RANGE', '起始日期晚于结束日期')
     const ids = [...new Set(channels)]
     const { account, state, connected } = this.source.auth()
     if (!account || state !== 'ready') throw new Fault('LOGIN', '请先登录', 409)
     if (!connected) throw new Fault('OFFLINE', '请在 Telegram 恢复连接后重试', 409)
-    const key = JSON.stringify([account, audience, ids, q, from, to])
+    const key = JSON.stringify([account, audience, ids, q, from, to, filesOnly])
+    const needle = q.normalize('NFKC').toLowerCase()
+    const matches = (p: Post) => !filesOnly || (p.file && (!needle ||
+      [p.file.name, p.text].some((s) => s.normalize('NFKC').toLowerCase().includes(needle))))
     const matched = new Set<string>()
-    const references: Array<{ result: Result; channel: string; id: string }> = []
+    const references: Array<{ result: Result; post: Post }> = []
     for (const [k, v] of this.saved) if (v.expires < Date.now()) this.saved.delete(k)
     const old = cursor ? this.saved.get(cursor) : undefined
     if (cursor && old?.key !== key) throw new Fault('CURSOR', '游标失效或查询条件已变，请重新查询')
@@ -97,7 +109,7 @@ export class Search {
     const cache = new Map<string, Post>(),
       members = new Map<string, Channel>()
     const started = Date.now()
-    let budget = 30,
+    let budget = filesOnly ? 12 : 30,
       paused = false
     const advance = async (s: Stream) => {
       if (heads.has(s)) return
@@ -105,13 +117,16 @@ export class Search {
         if (!members.has(s.id)) members.set(s.id, await this.readable(s.id))
         for (;;) {
           if (!s.ids.length && s.done) return
-          if (Date.now() - started > 15000 || budget <= 0) {
+          if (!s.ids.length && (Date.now() - started > 15000 || budget <= 0)) {
             paused = true
             return
           }
           if (!s.ids.length) {
             budget--
-            const { posts, next } = await this.source.page(s.id, q, s.next, Math.max(12, limit))
+            // Telegram text search misses filenames on posts with no caption. Scan bounded
+            // history pages and keep the real Telegram cursor even for pages with no files.
+            const { posts, next } = await this.source.page(s.id, filesOnly ? '' : q, s.next,
+              filesOnly ? 32 : Math.max(12, limit), filesOnly)
             if (next && next === s.next) throw new Fault('PAGING', '无法继续分页')
             s.next = next
             s.done = !next
@@ -121,6 +136,7 @@ export class Search {
                 s.done = true
                 break
               }
+              if (!matches(p)) continue
               s.ids.push(p.id)
               cache.set(s.id + '/' + p.id, p)
             }
@@ -128,7 +144,7 @@ export class Search {
           }
           const id = s.ids[0]
           const p = cache.get(s.id + '/' + id) ?? (await this.source.get(s.id, id))
-          if (p && p.channelId === s.id && p.id === id && p.time >= low && p.time < high) {
+          if (p && p.channelId === s.id && p.id === id && p.time >= low && p.time < high && matches(p)) {
             heads.set(s, p)
             return
           }
@@ -158,7 +174,7 @@ export class Search {
       if (hit) {
         matched.add(top.id)
         items.push(hit)
-        if (audience && post.text.trim()) references.push({ result: hit, channel: top.id, id: post.id })
+        if (audience) references.push({ result: hit, post })
       } else issues.add('已略过受限制或无可用链接的帖子')
       heads.delete(top)
       top.ids.shift()
@@ -171,10 +187,20 @@ export class Search {
     if (audience && references.length) {
       const now = Date.now()
       for (const [k, ref] of this.references) if (ref.expires <= now) this.references.delete(k)
-      for (const { result, channel, id } of references) {
-        if (this.references.size >= 2000) this.references.delete(this.references.keys().next().value!)
-        result.message_ref = randomUUID()
-        this.references.set(result.message_ref, { account, channel, id, audience, expires: now + lifetime })
+      for (const [k, ref] of this.files) if (ref.expires <= now) this.files.delete(k)
+      for (const { result, post } of references) {
+        const ref = { account, channel: post.channelId, id: post.id, audience, expires: now + lifetime }
+        if (post.text.trim()) {
+          if (this.references.size >= 2000) this.references.delete(this.references.keys().next().value!)
+          result.message_ref = randomUUID()
+          this.references.set(result.message_ref, ref)
+        }
+        if (audience === 'mcp' && post.file) {
+          if (this.files.size >= 2000) this.files.delete(this.files.keys().next().value!)
+          const { name, kind, size } = post.file
+          result.file = { name, kind, size, file_ref: randomUUID() }
+          this.files.set(result.file.file_ref, { ...ref, file: { ...post.file } })
+        }
       }
     }
     let next: string | undefined

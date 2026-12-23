@@ -1,7 +1,11 @@
 import { Fault, type Source, type Post } from './types.js'
+import { mkdir, writeFile, unlink } from 'node:fs/promises'
+import { resolve } from 'node:path'
 
 // Entirely synthetic and isolated from real account and webhook data.
-export function demoSource(now = Math.floor(Date.now() / 1000)): Source {
+export function demoSource(now = Math.floor(Date.now() / 1000), directory?: string): Source {
+  const data = Buffer.from('Hermes Telegram demo attachment\n')
+  const cache = directory && resolve(directory, 'files')
   const channels = ['系统更新', '开源速递', '航天日志', '设计周刊', '受限示例'].map((title, i) => ({
     id: String(i + 1),
     title,
@@ -20,6 +24,9 @@ export function demoSource(now = Math.floor(Date.now() / 1000)): Source {
       id = String(200 - i)
     return {
       channelId: c.id,
+      ...(i === 0 && cache ? { file: {
+        kind: 'document' as const, fileId: 1, uniqueId: 'demo-only', size: data.length, name: '更新说明.txt',
+      } } : {}),
       id,
       text: i === 0 ? [
         'Debian 13 发布安全更新，修复多个组件的问题。',
@@ -60,6 +67,17 @@ export function demoSource(now = Math.floor(Date.now() / 1000)): Source {
       return posts.find((p) => p.channelId === id && p.id === mid) ?? null
     },
     onPost() {},
+    ...(cache ? {
+      async download(file, signal, progress) {
+        if (file.uniqueId !== 'demo-only') throw new Fault('DEMO', '未知附件')
+        await mkdir(cache, { recursive: true, mode: 0o700 })
+        const path = resolve(cache, 'demo.txt')
+        await writeFile(path, data, { signal, mode: 0o600, flag: 'wx' })
+        progress(data.length)
+        return path
+      },
+      async release() { await unlink(resolve(cache, 'demo.txt')) },
+    } : {}),
     async close() {},
     async password() {
       throw new Fault('DEMO', '演示模式不接收密码')

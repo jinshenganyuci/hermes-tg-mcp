@@ -5,6 +5,7 @@ import { join, extname } from 'node:path'
 import QRCode from 'qrcode'
 import { z } from 'zod'
 import { registerMcp } from './mcp.js'
+import { idSchema } from './downloads.js'
 import { querySchema } from './search.js'
 import { messageSchema, ruleSchema } from './service.js'
 import { Fault } from './types.js'
@@ -69,10 +70,11 @@ export function createApp(r: Runtime, settings: Settings) {
       ((origin !== undefined || (req.method === 'POST' && path !== '/mcp')) && origin !== 'https://' + host)
     )
       throw new Fault('ORIGIN', '访问地址或来源无效', 403)
-    if (path !== '/mcp' && !path?.startsWith('/api/')) return
+    const mcp = path === '/mcp' || path === '/mcp/files/:download_id'
+    if (!mcp && !path?.startsWith('/api/')) return
     const f = failures.get(req.ip)
     if (f && f.until > Date.now() && f.n >= 12) throw new Fault('RATE_LIMIT', '请稍后再试', 429)
-    if (path === '/mcp') {
+    if (mcp) {
       const h = req.headers.authorization
       if (!h?.startsWith('Bearer ') || !check(h.slice(7), settings.mcpHash)) reject(req)
     } else if (path !== '/api/login' && (sessions.get(cookie(req)) ?? 0) <= Date.now())
@@ -152,6 +154,12 @@ export function createApp(r: Runtime, settings: Settings) {
   app.post('/api/hits', async (req) => {
     const { id } = z.strictObject({ id: z.string().max(64) }).parse(req.body)
     return { items: await r.current().monitor.recent(id) }
+  })
+  app.get('/mcp/files/:download_id', { exposeHeadRoute: false }, async (req, reply) => {
+    const { download_id } = idSchema.parse(req.params)
+    const { name, size, stream } = await r.current().downloads.open(download_id)
+    return reply.type('application/octet-stream').header('content-length', size)
+      .header('x-file-name', encodeURIComponent(name)).header('content-disposition', 'attachment').send(stream)
   })
   registerMcp(app, r)
   const types: Record<string, string> = {

@@ -71,8 +71,12 @@ test('HTTPS admin origin, cookie isolation, MCP auth, discovery and default join
   })
   assert.equal(init.serverInfo.name, 'hermes-tg-mcp')
   assert.deepEqual((await rpc('tools/list', {})).tools.map((v: { name: string }) => v.name).sort(), [
+    'cancel_download',
+    'download_file',
+    'download_status',
     'get_message',
     'list_channels',
+    'search_files',
     'search_messages',
   ])
   const query = (id: string) =>

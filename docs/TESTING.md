@@ -7,6 +7,7 @@ npm ci
 npm run check
 npm test
 npm run build
+python3 -B -m unittest discover -s tests -p 'test_delivery.py'
 ~~~
 
 Docker 多阶段构建也会执行类型检查、测试和生产构建。精简基础镜像缺少 OpenSSL 命令行时，会跳过依赖它生成测试证书的回环测试。
@@ -17,6 +18,12 @@ Docker 多阶段构建也会执行类型检查、测试和生产构建。精简�
 2. 在管理页「消息查询」选「系统更新」，搜索「Debian」，无需保存规则。首条结果的摘要应截断，点「查看全文」后应保留换行并显示末尾「演示更新日志结束。」。
 3. 用正确的 MCP 令牌调用 `list_channels`。应看到可读取的合成频道。用 `{"channels":["系统更新"],"q":"Debian","limit":1}` 调用 `search_messages`，再以 `{"message_ref":"<刚返回的引用>"}` 调用 `get_message`。确认 `text` 包含完整日志，结果没有发送到外部平台。
 4. 核对没有令牌时无法调用 MCP，受保护频道无法读取，管理页引用无法用于 MCP，监控未配置时保持关闭。分别用桌面和窄屏检查频道筛选与全文展开。
+
+## 验证下载和取件
+
+1. 在上述演示环境调用 `search_files`，传入 `{"channels":["系统更新"],"q":".txt"}`。用结果里的 `file.file_ref` 调用 `download_file`，指定 `folder` 为 `软件/示例`。若仍在下载，使用 `download_status` 等待完成。确认成品 `downloads/软件/示例/更新说明.txt` 的内容为 `Hermes Telegram demo attachment` 加一个换行符。
+2. 重名文件应加序号。绝对路径、父目录和符号链接应被拒绝。仅有管理 Cookie 或未带 Bearer 令牌时取件应返回 401。
+3. 若配置了 Hermes 取件工具，在本地用 `prepare_attachment` 传入完成的 `download_id`，确认工具返回的文件能被网关识别，且内容与原件一致。实际消息投递另需获准在目标平台验证。
 
 ## 用真实账号验收
 
