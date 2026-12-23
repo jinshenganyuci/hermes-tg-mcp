@@ -76,6 +76,19 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(saved.parent.stat().st_mode), 0o700)
             self.assertEqual(list(saved.parent.iterdir()), [saved])
 
+    def test_nas_adds_execute_on_creation(self):
+        original = os.open
+
+        def nas_open(name, flags, mode=0o777, **kwargs):
+            fd = original(name, flags, mode, **kwargs)
+            if flags & os.O_CREAT:
+                os.fchmod(fd, 0o700)
+            return fd
+
+        with patch.object(delivery.os, "open", side_effect=nas_open):
+            saved = self.mock_fetch(Response())
+        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+
     def test_truncated_response_does_not_leave_file(self):
         with self.assertRaisesRegex(delivery.DeliveryError, "未收到完整文件"):
             self.mock_fetch(Response(size=len(DATA) + 1))

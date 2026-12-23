@@ -129,6 +129,10 @@ def _cache(response, home: Path, name: str, size: int, deadline: float) -> Path:
             if time.monotonic() > deadline:
                 raise DeliveryError("取件超时，文件仍保存在 NAS。")
             f.flush()
+            # A NAS may grant owner execute on creation despite the requested mode.
+            os.fchmod(f.fileno(), 0o600)
+            if os.fstat(f.fileno()).st_mode & 0o777 != 0o600:
+                raise DeliveryError("无法设置附件缓存的私有权限。")
             os.fsync(f.fileno())
         # Check the visible chain before publishing under the final name.
         current_fd = _directory(root / job)

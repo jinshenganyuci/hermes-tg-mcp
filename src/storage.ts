@@ -138,6 +138,10 @@ export async function saveFile(options: {
     const verified = await input.stat({ bigint: true })
     if (bytes !== size || original.size !== verified.size || original.ctimeNs !== verified.ctimeNs || original.mtimeNs !== verified.mtimeNs)
       throw new Fault('DOWNLOAD_SOURCE', '下载源文件在保存期间发生变化', 502)
+    // Some NAS filesystems add owner execute on create even for mode 0600.
+    await output.chmod(0o600)
+    if (((await output.stat()).mode & 0o777) !== 0o600)
+      throw new Fault('DOWNLOAD_STORAGE', '下载目录无法应用私有文件权限', 500)
     await output.sync()
     checkCancel()
     await verify()
